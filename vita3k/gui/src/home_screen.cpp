@@ -426,6 +426,47 @@ static std::string get_label_name(GuiState &gui, const SortType &type) {
 
 static std::string first_visible_app, current_selected_app;
 
+// Shibuya grid: repeating 3-4-3 rows, with a half-column stagger.
+struct ShibuyaGridSlot {
+    int32_t row;
+    int32_t column;
+    int32_t columns;
+};
+
+static ShibuyaGridSlot shibuya_grid_slot(int32_t index) {
+    const int32_t group = index / 10;
+    const int32_t slot = index % 10;
+    if (slot < 3)
+        return { group * 3, slot, 3 };
+    if (slot < 7)
+        return { group * 3 + 1, slot - 3, 4 };
+    return { group * 3 + 2, slot - 7, 3 };
+}
+
+static int32_t shibuya_grid_horizontal_position(const ShibuyaGridSlot &slot) {
+    return 2 * slot.column - (slot.columns - 1);
+}
+
+static int32_t shibuya_grid_vertical_neighbor(int32_t index, int32_t last_index, int32_t direction) {
+    const auto current = shibuya_grid_slot(index);
+    const int32_t target_row = current.row + direction;
+    const int32_t target_x = shibuya_grid_horizontal_position(current);
+    int32_t best = index;
+    int32_t best_distance = 100;
+    for (int32_t i = std::max(0, index - 7); i <= std::min(last_index, index + 7); ++i) {
+        const auto candidate = shibuya_grid_slot(i);
+        if (candidate.row != target_row)
+            continue;
+        const int32_t delta = shibuya_grid_horizontal_position(candidate) - target_x;
+        const int32_t distance = delta < 0 ? -delta : delta;
+        if (distance < best_distance) {
+            best = i;
+            best_distance = distance;
+        }
+    }
+    return best;
+}
+
 static std::vector<std::string> apps_list_filtered;
 void browse_home_apps_list(GuiState &gui, EmuEnvState &emuenv, const uint32_t button) {
     if (apps_list_filtered.empty())
@@ -465,14 +506,13 @@ void browse_home_apps_list(GuiState &gui, EmuEnvState &emuenv, const uint32_t bu
     switch (button) {
     case SCE_CTRL_UP:
         if (emuenv.cfg.apps_list_grid) {
-            if (current_selected_app_index >= 4)
-                current_selected_app = apps_list_filtered[current_selected_app_index - 4];
+            current_selected_app = apps_list_filtered[shibuya_grid_vertical_neighbor(current_selected_app_index, apps_list_filtered_size, -1)];
         } else
             current_selected_app = prev_filtered_app;
         break;
     case SCE_CTRL_RIGHT:
         if (emuenv.cfg.apps_list_grid) {
-            if (((current_selected_app_index + 1) % 4 == 0) || (current_selected_app_index == apps_list_filtered_size))
+            if (current_selected_app_index == apps_list_filtered_size || shibuya_grid_slot(current_selected_app_index).column + 1 == shibuya_grid_slot(current_selected_app_index).columns)
                 switch_to_first_live_area_open_app();
             else
                 current_selected_app = next_filtered_app;
@@ -481,13 +521,12 @@ void browse_home_apps_list(GuiState &gui, EmuEnvState &emuenv, const uint32_t bu
         break;
     case SCE_CTRL_DOWN:
         if (emuenv.cfg.apps_list_grid) {
-            if ((current_selected_app_index + 4) <= apps_list_filtered_size)
-                current_selected_app = apps_list_filtered[current_selected_app_index + 4];
+            current_selected_app = apps_list_filtered[shibuya_grid_vertical_neighbor(current_selected_app_index, apps_list_filtered_size, 1)];
         } else
             current_selected_app = next_filtered_app;
         break;
     case SCE_CTRL_LEFT:
-        if (emuenv.cfg.apps_list_grid && (current_selected_app_index % 4 != 0))
+        if (emuenv.cfg.apps_list_grid && shibuya_grid_slot(current_selected_app_index).column != 0)
             current_selected_app = prev_filtered_app;
         break;
     case SCE_CTRL_R1:
@@ -616,121 +655,130 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
     const auto title_label = get_label_name(gui, TITLE);
     const auto last_time_label = get_label_name(gui, LAST_TIME);
     const float last_time_size = (ImGui::CalcTextSize(last_time_label.c_str()).x) + (38.f * VIEWPORT_SCALE.x);
-    ImGui::PushStyleColor(ImGuiCol_Text, GUI_COLOR_TEXT_TITLE);
-    ImGui::SetCursorPosY(4.f * VIEWPORT_SCALE.y);
-    if (!emuenv.cfg.apps_list_grid) {
-        ImGui::Columns(7);
-        ImGui::SetColumnWidth(0, column_icon_size);
-        if (ImGui::Button(lang["filter"].c_str()))
-            ImGui::OpenPopup("app_filter");
-        ImGui::NextColumn();
-        ImGui::SetColumnWidth(1, compat_size);
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() - (column_padding_size / 4.f));
-        if (ImGui::Button(compat_label.c_str()))
-            sort_app_list(gui, emuenv, COMPAT);
-        ImGui::NextColumn();
-        ImGui::SetColumnWidth(2, title_id_size);
-        if (ImGui::Button(title_id_label.c_str()))
-            sort_app_list(gui, emuenv, TITLE_ID);
-        ImGui::NextColumn();
-        ImGui::SetColumnWidth(3, app_ver_size);
-        if (ImGui::Button(app_ver_label.c_str()))
-            sort_app_list(gui, emuenv, APP_VER);
-        ImGui::NextColumn();
-        ImGui::SetColumnWidth(4, category_size);
-        if (ImGui::Button(category_label.c_str()))
-            sort_app_list(gui, emuenv, CATEGORY);
-        ImGui::NextColumn();
-        ImGui::SetColumnWidth(5, last_time_size);
-        if (ImGui::Button(last_time_label.c_str()))
-            sort_app_list(gui, emuenv, LAST_TIME);
-        ImGui::NextColumn();
-        if (ImGui::Button(title_label.c_str()))
-            sort_app_list(gui, emuenv, TITLE);
-    } else {
-        ImGui::Columns(2);
-        ImGui::SetColumnWidth(0, 90 * VIEWPORT_SCALE.x);
-        if (ImGui::Button(lang["filter"].c_str()))
-            ImGui::OpenPopup("app_filter");
-        ImGui::NextColumn();
-        if (ImGui::Button(lang["sort_app"].c_str()))
-            ImGui::OpenPopup("sort_apps");
-        if (ImGui::BeginPopup("sort_apps")) {
-            ImGui::PushStyleColor(ImGuiCol_Text, GUI_COLOR_TEXT);
-            if (ImGui::MenuItem(app_ver_label.c_str(), nullptr, gui.app_selector.app_list_sorted[APP_VER] != NOT_SORTED))
-                sort_app_list(gui, emuenv, APP_VER);
-            if (ImGui::MenuItem(category_label.c_str(), nullptr, gui.app_selector.app_list_sorted[CATEGORY] != NOT_SORTED))
-                sort_app_list(gui, emuenv, CATEGORY);
-            if (ImGui::MenuItem(compat_label.c_str(), nullptr, gui.app_selector.app_list_sorted[COMPAT] != NOT_SORTED))
+    // Keep the original controls available, but hide the grid toolbar by default.
+    static bool shibuya_toolbar_open = false;
+    if (emuenv.cfg.apps_list_grid) {
+        ImGui::SetCursorPos(ImVec2(12.f * VIEWPORT_SCALE.x, 4.f * VIEWPORT_SCALE.y));
+        if (ImGui::Button(shibuya_toolbar_open ? "Hide menu##shibuya" : "Menu##shibuya"))
+            shibuya_toolbar_open = !shibuya_toolbar_open;
+    }
+    if (!emuenv.cfg.apps_list_grid || shibuya_toolbar_open) {
+        ImGui::PushStyleColor(ImGuiCol_Text, GUI_COLOR_TEXT_TITLE);
+        ImGui::SetCursorPosY((emuenv.cfg.apps_list_grid ? 34.f : 4.f) * VIEWPORT_SCALE.y);
+        if (!emuenv.cfg.apps_list_grid) {
+            ImGui::Columns(7);
+            ImGui::SetColumnWidth(0, column_icon_size);
+            if (ImGui::Button(lang["filter"].c_str()))
+                ImGui::OpenPopup("app_filter");
+            ImGui::NextColumn();
+            ImGui::SetColumnWidth(1, compat_size);
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() - (column_padding_size / 4.f));
+            if (ImGui::Button(compat_label.c_str()))
                 sort_app_list(gui, emuenv, COMPAT);
-            if (ImGui::MenuItem(last_time_label.c_str(), nullptr, gui.app_selector.app_list_sorted[LAST_TIME] != NOT_SORTED))
-                sort_app_list(gui, emuenv, LAST_TIME);
-            if (ImGui::MenuItem(title_label.c_str(), nullptr, gui.app_selector.app_list_sorted[TITLE] != NOT_SORTED))
-                sort_app_list(gui, emuenv, TITLE);
-            if (ImGui::MenuItem(title_id_label.c_str(), nullptr, gui.app_selector.app_list_sorted[TITLE_ID] != NOT_SORTED))
+            ImGui::NextColumn();
+            ImGui::SetColumnWidth(2, title_id_size);
+            if (ImGui::Button(title_id_label.c_str()))
                 sort_app_list(gui, emuenv, TITLE_ID);
+            ImGui::NextColumn();
+            ImGui::SetColumnWidth(3, app_ver_size);
+            if (ImGui::Button(app_ver_label.c_str()))
+                sort_app_list(gui, emuenv, APP_VER);
+            ImGui::NextColumn();
+            ImGui::SetColumnWidth(4, category_size);
+            if (ImGui::Button(category_label.c_str()))
+                sort_app_list(gui, emuenv, CATEGORY);
+            ImGui::NextColumn();
+            ImGui::SetColumnWidth(5, last_time_size);
+            if (ImGui::Button(last_time_label.c_str()))
+                sort_app_list(gui, emuenv, LAST_TIME);
+            ImGui::NextColumn();
+            if (ImGui::Button(title_label.c_str()))
+                sort_app_list(gui, emuenv, TITLE);
+        } else {
+            ImGui::Columns(2);
+            ImGui::SetColumnWidth(0, 90 * VIEWPORT_SCALE.x);
+            if (ImGui::Button(lang["filter"].c_str()))
+                ImGui::OpenPopup("app_filter");
+            ImGui::NextColumn();
+            if (ImGui::Button(lang["sort_app"].c_str()))
+                ImGui::OpenPopup("sort_apps");
+            if (ImGui::BeginPopup("sort_apps")) {
+                ImGui::PushStyleColor(ImGuiCol_Text, GUI_COLOR_TEXT);
+                if (ImGui::MenuItem(app_ver_label.c_str(), nullptr, gui.app_selector.app_list_sorted[APP_VER] != NOT_SORTED))
+                    sort_app_list(gui, emuenv, APP_VER);
+                if (ImGui::MenuItem(category_label.c_str(), nullptr, gui.app_selector.app_list_sorted[CATEGORY] != NOT_SORTED))
+                    sort_app_list(gui, emuenv, CATEGORY);
+                if (ImGui::MenuItem(compat_label.c_str(), nullptr, gui.app_selector.app_list_sorted[COMPAT] != NOT_SORTED))
+                    sort_app_list(gui, emuenv, COMPAT);
+                if (ImGui::MenuItem(last_time_label.c_str(), nullptr, gui.app_selector.app_list_sorted[LAST_TIME] != NOT_SORTED))
+                    sort_app_list(gui, emuenv, LAST_TIME);
+                if (ImGui::MenuItem(title_label.c_str(), nullptr, gui.app_selector.app_list_sorted[TITLE] != NOT_SORTED))
+                    sort_app_list(gui, emuenv, TITLE);
+                if (ImGui::MenuItem(title_id_label.c_str(), nullptr, gui.app_selector.app_list_sorted[TITLE_ID] != NOT_SORTED))
+                    sort_app_list(gui, emuenv, TITLE_ID);
+                ImGui::PopStyleColor();
+                ImGui::EndPopup();
+            }
+        }
+        if (ImGui::BeginPopup("app_filter")) {
+            ImGui::PushStyleColor(ImGuiCol_Text, GUI_COLOR_TEXT);
+            if (ImGui::MenuItem(lang["all"].c_str(), nullptr, app_region == ALL && app_compat_state == ALL_COMPAT_STATE)) {
+                app_region = AppRegion::ALL;
+                app_compat_state = ALL_COMPAT_STATE;
+            }
+            if (ImGui::BeginMenu(lang["by_region"].c_str())) {
+                ImGui::SetWindowFontScale(1.1f * VIEWPORT_RES_SCALE.x);
+                if (ImGui::MenuItem(lang["usa"].c_str(), nullptr, app_region == USA))
+                    app_region = USA;
+                if (ImGui::MenuItem(lang["europe"].c_str(), nullptr, app_region == EURO))
+                    app_region = EURO;
+                if (ImGui::MenuItem(lang["japan"].c_str(), nullptr, app_region == JAPAN))
+                    app_region = JAPAN;
+                if (ImGui::MenuItem(lang["asia"].c_str(), nullptr, app_region == ASIA))
+                    app_region = ASIA;
+                ImGui::EndMenu();
+            }
+            if (ImGui::BeginMenu(lang["by_type"].c_str())) {
+                ImGui::SetWindowFontScale(1.1f * VIEWPORT_RES_SCALE.x);
+                if (ImGui::MenuItem(lang["commercial"].c_str(), nullptr, app_region == COMMERCIAL))
+                    app_region = COMMERCIAL;
+                if (ImGui::MenuItem(lang["homebrew"].c_str(), nullptr, app_region == HOMEBREW))
+                    app_region = HOMEBREW;
+                ImGui::EndMenu();
+            }
+            if (ImGui::BeginMenu(lang["by_compatibility_state"].c_str())) {
+                ImGui::SetWindowFontScale(1.1f * VIEWPORT_RES_SCALE.x);
+                if (ImGui::MenuItem(lang["all"].c_str(), nullptr, app_compat_state == ALL_COMPAT_STATE))
+                    app_compat_state = ALL_COMPAT_STATE;
+                auto &lang_compat = gui.lang.compatibility.states;
+                for (int32_t i = compat::UNKNOWN; i <= compat::PLAYABLE; i++) {
+                    const auto compat_state = static_cast<compat::CompatibilityState>(i);
+                    ImGui::PushStyleColor(ImGuiCol_Text, gui.compat.compat_color[compat_state]);
+                    if (ImGui::MenuItem(lang_compat[compat_state].c_str(), nullptr, app_compat_state == compat_state))
+                        app_compat_state = compat_state;
+                    ImGui::PopStyleColor();
+                }
+
+                ImGui::EndMenu();
+            }
             ImGui::PopStyleColor();
             ImGui::EndPopup();
         }
-    }
-    if (ImGui::BeginPopup("app_filter")) {
-        ImGui::PushStyleColor(ImGuiCol_Text, GUI_COLOR_TEXT);
-        if (ImGui::MenuItem(lang["all"].c_str(), nullptr, app_region == ALL && app_compat_state == ALL_COMPAT_STATE)) {
-            app_region = AppRegion::ALL;
-            app_compat_state = ALL_COMPAT_STATE;
-        }
-        if (ImGui::BeginMenu(lang["by_region"].c_str())) {
-            ImGui::SetWindowFontScale(1.1f * VIEWPORT_RES_SCALE.x);
-            if (ImGui::MenuItem(lang["usa"].c_str(), nullptr, app_region == USA))
-                app_region = USA;
-            if (ImGui::MenuItem(lang["europe"].c_str(), nullptr, app_region == EURO))
-                app_region = EURO;
-            if (ImGui::MenuItem(lang["japan"].c_str(), nullptr, app_region == JAPAN))
-                app_region = JAPAN;
-            if (ImGui::MenuItem(lang["asia"].c_str(), nullptr, app_region == ASIA))
-                app_region = ASIA;
-            ImGui::EndMenu();
-        }
-        if (ImGui::BeginMenu(lang["by_type"].c_str())) {
-            ImGui::SetWindowFontScale(1.1f * VIEWPORT_RES_SCALE.x);
-            if (ImGui::MenuItem(lang["commercial"].c_str(), nullptr, app_region == COMMERCIAL))
-                app_region = COMMERCIAL;
-            if (ImGui::MenuItem(lang["homebrew"].c_str(), nullptr, app_region == HOMEBREW))
-                app_region = HOMEBREW;
-            ImGui::EndMenu();
-        }
-        if (ImGui::BeginMenu(lang["by_compatibility_state"].c_str())) {
-            ImGui::SetWindowFontScale(1.1f * VIEWPORT_RES_SCALE.x);
-            if (ImGui::MenuItem(lang["all"].c_str(), nullptr, app_compat_state == ALL_COMPAT_STATE))
-                app_compat_state = ALL_COMPAT_STATE;
-            auto &lang_compat = gui.lang.compatibility.states;
-            for (int32_t i = compat::UNKNOWN; i <= compat::PLAYABLE; i++) {
-                const auto compat_state = static_cast<compat::CompatibilityState>(i);
-                ImGui::PushStyleColor(ImGuiCol_Text, gui.compat.compat_color[compat_state]);
-                if (ImGui::MenuItem(lang_compat[compat_state].c_str(), nullptr, app_compat_state == compat_state))
-                    app_compat_state = compat_state;
-                ImGui::PopStyleColor();
-            }
-
-            ImGui::EndMenu();
-        }
         ImGui::PopStyleColor();
-        ImGui::EndPopup();
+        const auto search_bar_size = 120.f * VIEWPORT_SCALE.x;
+        ImGui::SameLine(ImGui::GetColumnWidth() - ImGui::CalcTextSize(lang["refresh"].c_str()).x - search_bar_size - (78 * VIEWPORT_SCALE.x));
+        if (ImGui::Button(lang["refresh"].c_str()))
+            init_user_apps(gui, emuenv);
+        ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Text, GUI_COLOR_SEARCH_BAR_TEXT);
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, GUI_COLOR_SEARCH_BAR_BG);
+        gui.app_search_bar.Draw("##app_search_bar", search_bar_size);
+        ImGui::PopStyleColor(2);
+        ImGui::NextColumn();
+        ImGui::Columns(1);
+        ImGui::Separator();
     }
-    ImGui::PopStyleColor();
-    const auto search_bar_size = 120.f * VIEWPORT_SCALE.x;
-    ImGui::SameLine(ImGui::GetColumnWidth() - ImGui::CalcTextSize(lang["refresh"].c_str()).x - search_bar_size - (78 * VIEWPORT_SCALE.x));
-    if (ImGui::Button(lang["refresh"].c_str()))
-        init_user_apps(gui, emuenv);
-    ImGui::SameLine();
-    ImGui::PushStyleColor(ImGuiCol_Text, GUI_COLOR_SEARCH_BAR_TEXT);
-    ImGui::PushStyleColor(ImGuiCol_FrameBg, GUI_COLOR_SEARCH_BAR_BG);
-    gui.app_search_bar.Draw("##app_search_bar", search_bar_size);
-    ImGui::PopStyleColor(2);
-    ImGui::NextColumn();
-    ImGui::Columns(1);
-    ImGui::Separator();
-    const auto MARGIN_HEIGHT = INFORMATION_BAR_HEIGHT + (34.f * VIEWPORT_SCALE.y);
+    const auto MARGIN_HEIGHT = INFORMATION_BAR_HEIGHT + ((emuenv.cfg.apps_list_grid && shibuya_toolbar_open ? 64.f : 34.f) * VIEWPORT_SCALE.y);
     const auto POS_APP_LIST = ImVec2(VIEWPORT_POS.x + (60.f * VIEWPORT_SCALE.x), VIEWPORT_POS.y + MARGIN_HEIGHT);
     const auto SIZE_APP_LIST = ImVec2(emuenv.cfg.apps_list_grid ? 840.f * VIEWPORT_SCALE.x : 900.f * VIEWPORT_SCALE.x, VIEWPORT_SIZE.y - MARGIN_HEIGHT);
     auto child_flags = ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings;
@@ -750,7 +798,8 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
         scroll_type = 0;
     }
 
-    const auto GRID_COLUMN_SIZE = 208.f * VIEWPORT_SCALE.x;
+    const float grid_pitch_x = SIZE_APP_LIST.x / 5.f;
+    const float grid_label_width = grid_pitch_x - 12.f * VIEWPORT_SCALE.x;
     const ImVec2 list_selectable_size(0.f, ICON_SIZE.y + (10.f * VIEWPORT_SCALE.y));
     const ImVec2 SELECTABLE_APP_SIZE = emuenv.cfg.apps_list_grid ? ICON_SIZE : list_selectable_size;
 
@@ -762,15 +811,12 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
         ImGui::SetColumnWidth(3, app_ver_size);
         ImGui::SetColumnWidth(4, category_size);
         ImGui::SetColumnWidth(5, last_time_size);
-    } else {
-        ImGui::Columns(4, nullptr, false);
-        ImGui::SetColumnWidth(0, GRID_COLUMN_SIZE);
-        ImGui::SetColumnWidth(1, GRID_COLUMN_SIZE);
-        ImGui::SetColumnWidth(2, GRID_COLUMN_SIZE);
-        ImGui::SetColumnWidth(3, GRID_COLUMN_SIZE);
     }
 
     ImGui::SetWindowFontScale(emuenv.cfg.apps_list_grid ? 0.85f : 1.1f);
+    const float grid_label_height = 2.f * ImGui::GetTextLineHeightWithSpacing();
+    const float grid_pitch_y = std::max(132.f * VIEWPORT_SCALE.y, ICON_SIZE.y + grid_label_height + 12.f * VIEWPORT_SCALE.y);
+    const float grid_top = ImGui::GetCursorPosY() + 6.f * VIEWPORT_SCALE.y;
     ImGui::PushStyleColor(ImGuiCol_Text, GUI_COLOR_TEXT);
 
     std::vector<std::string> visible_apps{};
@@ -793,10 +839,12 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
             if (!gui.app_search_bar.PassFilter(app.title.c_str()) && !gui.app_search_bar.PassFilter(app.title_id.c_str()))
                 continue;
 
+            const auto slot = shibuya_grid_slot(static_cast<int32_t>(apps_list_filtered.size()));
+            const float GRID_INIT_POS = SIZE_APP_LIST.x / 2.f + 0.5f * grid_pitch_x * shibuya_grid_horizontal_position(slot);
+            const float GRID_ICON_POS = GRID_INIT_POS - ICON_SIZE.x / 2.f;
+            if (emuenv.cfg.apps_list_grid)
+                ImGui::SetCursorPos(ImVec2(GRID_ICON_POS, grid_top + slot.row * grid_pitch_y));
             const auto POS_ICON = ImGui::GetCursorPos();
-            const auto GRID_INIT_POS = POS_ICON.x + (GRID_COLUMN_SIZE / 2.f) - (10.f * VIEWPORT_SCALE.x);
-
-            const auto GRID_ICON_POS = GRID_INIT_POS - (ICON_SIZE.x / 2.f);
             ImGui::PushID(app.path.c_str());
 
             if (emuenv.cfg.apps_list_grid)
@@ -817,12 +865,12 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
                 emuenv.app_path = app.path;
             if (emuenv.app_path == app.path)
                 draw_app_context_menu(gui, emuenv, app.path);
-            const auto STITLE_SIZE = ImGui::CalcTextSize(app.stitle.c_str(), 0, false, ICON_SIZE.x + (42.f * VIEWPORT_SCALE.x));
+            const auto STITLE_SIZE = ImGui::CalcTextSize(app.stitle.c_str(), nullptr, false, grid_label_width);
             const auto item_rect_max = ImGui::GetItemRectMax().y;
 
             // Get the min and full item rect max, depending on the view mode.
             const auto MIN_ITEM_RECT_MAX = emuenv.cfg.apps_list_grid ? item_rect_max : item_rect_max - (5.f * VIEWPORT_SCALE.y);
-            const auto FULL_ITEM_RECT_MAX = emuenv.cfg.apps_list_grid ? item_rect_max + ImGui::GetStyle().ItemSpacing.y + STITLE_SIZE.y : item_rect_max;
+            const auto FULL_ITEM_RECT_MAX = emuenv.cfg.apps_list_grid ? item_rect_max + ImGui::GetStyle().ItemSpacing.y + std::min(STITLE_SIZE.y, grid_label_height) : item_rect_max;
 
             auto item_rect_min = item_rect_max - SELECTABLE_APP_SIZE.y;
             const auto MAX_LIST_POS = POS_APP_LIST.y + SIZE_APP_LIST.y;
@@ -924,12 +972,20 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
                 ImGui::PopStyleColor();
                 ImGui::PopStyleVar();
             } else {
-                ImGui::SetCursorPos(ImVec2(GRID_INIT_POS - (STITLE_SIZE.x / 2.f), POS_ICON.y + SELECTABLE_APP_SIZE.y + ImGui::GetStyle().ItemSpacing.y));
-                ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + (GRID_COLUMN_SIZE - (38.f * VIEWPORT_SCALE.x)));
-                ImGui::TextColored(!gui.theme_backgrounds_font_color.empty() && gui.users[emuenv.io.user_id].use_theme_bg ? gui.theme_backgrounds_font_color[gui.current_theme_bg] : GUI_COLOR_TEXT, "%s", app.stitle.c_str());
-                ImGui::PopTextWrapPos();
+                // Render a centered, two-line label with a subtle contrasting shadow.
+                const float label_width = std::min(STITLE_SIZE.x, grid_label_width);
+                ImGui::SetCursorPos(ImVec2(GRID_INIT_POS - label_width / 2.f, POS_ICON.y + ICON_SIZE.y + ImGui::GetStyle().ItemSpacing.y));
+                const auto text_pos = ImGui::GetCursorScreenPos();
+                const auto text_color = !gui.theme_backgrounds_font_color.empty() && gui.users[emuenv.io.user_id].use_theme_bg ? gui.theme_backgrounds_font_color[gui.current_theme_bg] : GUI_COLOR_TEXT;
+                const ImU32 shadow_color = (text_color.x + text_color.y + text_color.z > 1.5f) ? IM_COL32(0, 0, 0, 180) : IM_COL32(255, 255, 255, 160);
+                auto *draw_list = ImGui::GetWindowDrawList();
+                draw_list->PushClipRect(ImVec2(text_pos.x - 2.f, text_pos.y - 2.f), ImVec2(text_pos.x + grid_label_width + 2.f, text_pos.y + grid_label_height), true);
+                draw_list->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(text_pos.x + 1.f, text_pos.y + 1.f), shadow_color, app.stitle.c_str(), nullptr, grid_label_width);
+                draw_list->AddText(ImGui::GetFont(), ImGui::GetFontSize(), text_pos, ImGui::GetColorU32(text_color), app.stitle.c_str(), nullptr, grid_label_width);
+                draw_list->PopClipRect();
             }
-            ImGui::NextColumn();
+            if (!emuenv.cfg.apps_list_grid)
+                ImGui::NextColumn();
             ImGui::PopID();
         }
     };
@@ -941,6 +997,12 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
     // Draw User Applications
     display_app(gui.app_selector.user_apps, gui.app_selector.user_apps_icon);
 
+    if (emuenv.cfg.apps_list_grid && !apps_list_filtered.empty()) {
+        const auto last_slot = shibuya_grid_slot(static_cast<int32_t>(apps_list_filtered.size() - 1));
+        // Reserve content height for the manual grid so scrolling remains functional.
+        ImGui::SetCursorPos(ImVec2(0.f, grid_top + (last_slot.row + 1) * grid_pitch_y));
+        ImGui::Dummy(ImVec2(1.f, 1.f));
+    }
     ImGui::PopStyleColor();
     ImGui::Columns(1);
     ImGui::SetWindowFontScale(1.f);
