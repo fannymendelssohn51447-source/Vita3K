@@ -210,6 +210,7 @@ static void init_font(GuiState &gui, EmuEnvState &emuenv) {
 
     for (int font_scale_count = std::size(FontScaleCandidates); font_scale_count > 0; font_scale_count--) {
         shibuya::fonts.assign(font_scale_count, nullptr);
+        for (auto &family : shibuya::couture_fonts) family.assign(font_scale_count, nullptr);
         for (int i = 0; i < font_scale_count; i++) {
             float scale = FontScaleCandidates[i];
 
@@ -243,6 +244,23 @@ static void init_font(GuiState &gui, EmuEnvState &emuenv) {
                 soft_config.RasterizerDensity = scale;
                 shibuya::fonts[i] = io.Fonts->AddFontFromFileTTF(path, soft_config.SizePixels, &soft_config, io.Fonts->GetGlyphRangesDefault());
                 if (shibuya::fonts[i]) break;
+            }
+#endif
+            // Optional English font families. Original Vita and CJK fonts stay intact.
+#ifdef __ANDROID__
+            for (int family = 2; family < shibuya::font_count; ++family) {
+                try {
+                    auto path = fs::path(shibuya::asset_dir) / "fonts" / shibuya::font_files[family];
+                    if (family == shibuya::font_count - 1 && !fs::exists(path))
+                        path = fs::path(shibuya::asset_dir) / "fonts/Custom.otf";
+                    if (!fs::is_regular_file(path) || fs::file_size(path) < 1000 || fs::file_size(path) > 8 * 1024 * 1024) continue;
+                    ImFontConfig couture_config{};
+                    couture_config.SizePixels = 19.2f;
+                    couture_config.OversampleH = 2;
+                    couture_config.OversampleV = 2;
+                    couture_config.RasterizerDensity = scale;
+                    shibuya::couture_fonts[family][i] = io.Fonts->AddFontFromFileTTF(fs_utils::path_to_utf8(path).c_str(), couture_config.SizePixels, &couture_config, io.Fonts->GetGlyphRangesDefault());
+                } catch (const std::exception &e) { LOG_WARN("Shibuya font loading: {}", e.what()); }
             }
 #endif
             const auto fw_font_path{ emuenv.pref_path / "sa0/data/font/pvf" };
@@ -371,6 +389,22 @@ static IconData load_app_icon(GuiState &gui, EmuEnvState &emuenv, const std::str
 
     const auto APP_INDEX = get_app_index(gui, app_path);
 
+#ifdef __ANDROID__
+    if (!app_path.empty() && app_path.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-") == std::string::npos) {
+        try {
+            const auto path = fs::path(shibuya::asset_dir) / "icons" / (app_path + ".png");
+            if (fs::is_regular_file(path) && fs::file_size(path) <= 2 * 1024 * 1024 && fs_utils::read_data(path, buffer)) {
+                int components = 0;
+                if (stbi_info_from_memory(buffer.data(), static_cast<int>(buffer.size()), &image.width, &image.height, &components) && image.width == 128 && image.height == 128) {
+                    image.data.reset(stbi_load_from_memory(buffer.data(), static_cast<int>(buffer.size()), &image.width, &image.height, nullptr, STBI_rgb_alpha));
+                    if (image.data) return image;
+                }
+                image.data.reset();
+                buffer.clear();
+            }
+        } catch (const std::exception &e) { LOG_WARN("Shibuya custom icon: {}", e.what()); }
+    }
+#endif
     if (!vfs::read_app_file(buffer, emuenv.pref_path, app_path, "sce_sys/icon0.png")) {
         buffer = init_default_icon(gui, emuenv);
         if (buffer.empty()) {

@@ -602,6 +602,7 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
         }
         queued_theme.clear();
     }
+    shibuya::switch_profile(emuenv.config_path, gui.users[emuenv.io.user_id].theme_id.empty() ? std::string("default") : gui.users[emuenv.io.user_id].theme_id);
     const auto accent = shibuya::accent(gui.information_bar_color.bar);
     const auto ink = shibuya::ink(accent);
 
@@ -691,9 +692,12 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
         }
     }
 
+    if (grid && shibuya::dim > 0.f) {
+        ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(VIEWPORT_POS.x,VIEWPORT_POS.y+INFORMATION_BAR_HEIGHT), ImVec2(VIEWPORT_POS.x+VIEWPORT_SIZE.x,VIEWPORT_POS.y+VIEWPORT_SIZE.y), shibuya::rgba(0,0,0,shibuya::dim));
+    }
     // Size of the icon depending view mode
     const float unit = std::min(VIEWPORT_SCALE.x, VIEWPORT_SCALE.y);
-    const float shibuya_bubble_size = std::max(24.f * unit, std::min(96.f * unit, (VIEWPORT_SIZE.y - INFORMATION_BAR_HEIGHT - 82.f * VIEWPORT_SCALE.y) / 3.f - 37.f * unit));
+    const float shibuya_bubble_size = std::max(24.f * unit, std::min(std::min(shibuya::diameter * unit, VIEWPORT_SIZE.x * .16f * shibuya::spacing), (VIEWPORT_SIZE.y - INFORMATION_BAR_HEIGHT - 82.f * VIEWPORT_SCALE.y) / 3.f - (shibuya::labels ? 41.f * unit : 12.f * unit)));
     const ImVec2 ICON_SIZE(emuenv.cfg.apps_list_grid ? ImVec2(shibuya_bubble_size, shibuya_bubble_size) : ImVec2(emuenv.cfg.icon_size * VIEWPORT_SCALE.x, emuenv.cfg.icon_size * VIEWPORT_SCALE.x));
 
     // Size of column padding
@@ -734,24 +738,82 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
             shibuya_toolbar_open = !shibuya_toolbar_open;
         ImGui::SameLine();
         if (ImGui::Button("Style##shibuya")) ImGui::OpenPopup("##shibuya_style");
+        ImGui::SetNextWindowSize(ImVec2(std::min(470.f * unit, VIEWPORT_SIZE.x*.85f),std::min(435.f * unit,VIEWPORT_SIZE.y*.80f)),ImGuiCond_Always);
         if (ImGui::BeginPopup("##shibuya_style")) {
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(.96f,.96f,1.f,1.f));
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(.25f,.27f,.37f,1.f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(.36f,.38f,.50f,1.f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(.42f,.44f,.58f,1.f));
+            ImGui::PushStyleColor(ImGuiCol_SliderGrab, accent);
+            ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, shibuya::lighten(accent,.25f));
+            ImGui::PushStyleColor(ImGuiCol_CheckMark, accent);
             bool changed = false;
-            ImGui::TextUnformatted("Shibuya Edition / Appearance");
-            for (int p = 0; p < shibuya::palette_count; ++p) {
-                if (ImGui::Selectable(shibuya::names[p], shibuya::palette == p, ImGuiSelectableFlags_None)) {
-                    shibuya::palette = p; changed = true;
+            ImGui::TextUnformatted("Shibuya / Crystal & Couture");
+            // Real-time preview uses the same glass renderer as the home screen.
+            const ImVec2 preview_origin=ImGui::GetCursorScreenPos();
+            const float pr=26.f*unit;
+            const ImVec2 pc(preview_origin.x+pr+8.f*unit,preview_origin.y+pr+4.f*unit);
+            auto *preview=ImGui::GetWindowDrawList();
+            shibuya::glass_base(preview,pc,pr,unit,accent,1.f);
+            preview->AddCircleFilled(pc,pr*shibuya::inset*.72f,ImGui::ColorConvertFloat4ToU32(accent),32);
+            shibuya::glass_top(preview,pc,pr,unit,accent,1.f,true);
+            ImGui::Dummy(ImVec2(2.f*pr+16.f*unit,2.f*pr+12.f*unit));
+            ImGui::SameLine();
+            ImGui::TextUnformatted(shibuya::finish_names[shibuya::finish]);
+            if (ImGui::BeginTabBar("##couture_tabs")) {
+                if (ImGui::BeginTabItem("Glass")) {
+                    changed |= ImGui::Combo("Finish", &shibuya::finish, shibuya::finish_names, IM_ARRAYSIZE(shibuya::finish_names));
+                    changed |= ImGui::Checkbox("Glass effects", &shibuya::glossy);
+                    changed |= ImGui::SliderFloat("Gloss",&shibuya::gloss,0.f,1.f,"%.2f");
+                    changed |= ImGui::SliderFloat("Shell opacity",&shibuya::opacity,.1f,1.f,"%.2f");
+                    changed |= ImGui::SliderFloat("Diameter",&shibuya::diameter,60.f,110.f,"%.0f");
+                    changed |= ImGui::SliderFloat("Icon inset",&shibuya::inset,.58f,1.f,"%.2f");
+                    changed |= ImGui::SliderFloat("Shadow",&shibuya::shadow,0.f,1.f,"%.2f");
+                    changed |= ImGui::SliderFloat("Selection glow",&shibuya::glow,0.f,1.f,"%.2f");
+                    if (ImGui::Button("Load custom.finish")) { const bool ok=shibuya::import_finish(); changed|=ok; shibuya::message=ok?"Finish loaded":"Missing/invalid custom.finish"; }
+                    ImGui::EndTabItem();
                 }
+                if (ImGui::BeginTabItem("Type")) {
+                    if (ImGui::BeginCombo("English font",shibuya::font_names[shibuya::font_choice])) {
+                        for(int f=0;f<shibuya::font_count;++f) {
+                            const bool available=f==0 || shibuya::choice_font(f,emuenv.current_font_level);
+                            std::string name=std::string(shibuya::font_names[f])+(available?"":" (not loaded)");
+                            if(ImGui::Selectable(name.c_str(),shibuya::font_choice==f) && available) {shibuya::font_choice=f;changed=true;}
+                        }
+                        ImGui::EndCombo();
+                    }
+                    changed |= ImGui::SliderFloat("Label scale",&shibuya::label_size_factor,.7f,1.3f,"%.2f");
+                    changed |= ImGui::SliderFloat("Text shadow",&shibuya::label_shadow,0.f,1.f,"%.2f");
+                    changed |= ImGui::Checkbox("Show app names",&shibuya::labels);
+                    changed |= ImGui::Checkbox("Custom label color",&shibuya::custom_label);
+                    if(shibuya::custom_label) changed|=ImGui::ColorEdit3("Label color",shibuya::label_rgb,ImGuiColorEditFlags_NoInputs);
+                    ImGui::TextWrapped("English labels and controls. Other scripts keep the original font. Restart after adding fonts.");
+                    ImGui::EndTabItem();
+                }
+                if (ImGui::BeginTabItem("Theme")) {
+                    changed |= ImGui::Combo("Accent",&shibuya::palette,shibuya::names,shibuya::palette_count);
+                    if(shibuya::palette==7) changed|=ImGui::ColorEdit3("Custom accent",shibuya::custom,ImGuiColorEditFlags_NoInputs);
+                    changed |= ImGui::SliderFloat("Bar opacity",&shibuya::bar_alpha,.25f,1.f,"%.2f");
+                    changed |= ImGui::SliderFloat("Wallpaper dim",&shibuya::dim,0.f,.65f,"%.2f");
+                    changed |= ImGui::Checkbox("Pastel star wallpaper",&shibuya::backdrop);
+                    changed |= ImGui::Checkbox("Rotate theme wallpapers",&shibuya::rotate_wallpapers);
+                    changed |= ImGui::Checkbox("Remember each theme",&shibuya::profiles);
+                    if(ImGui::Button("Export profile")) shibuya::message=shibuya::export_profile()?"Exported appearance.txt":"Export failed (create asset folder)";
+                    if(ImGui::Button("Import profile")) { const bool ok=shibuya::import_profile(); changed|=ok; shibuya::message=ok?"Profile imported":"Missing/invalid appearance.txt"; }
+                    if(ImGui::Button("Restore couture defaults")) {shibuya::reset_couture();changed=true;}
+                    ImGui::EndTabItem();
+                }
+                if (ImGui::BeginTabItem("Motion")) {
+                    const char *const modes[]={"Original entrance", "Float", "Pulse on focus", "Gentle bounce"};
+                    changed |= ImGui::Checkbox("Bubble animations",&shibuya::motion);
+                    changed |= ImGui::Combo("Motion",&shibuya::animation,modes,IM_ARRAYSIZE(modes));
+                    changed |= ImGui::SliderFloat("Row spacing",&shibuya::spacing,.72f,1.f,"%.2f");
+                    ImGui::EndTabItem();
+                }
+                ImGui::EndTabBar();
             }
-            if (shibuya::palette == 7)
-                changed |= ImGui::ColorEdit3("Custom accent", shibuya::custom, ImGuiColorEditFlags_NoInputs);
-            ImGui::Separator();
-            changed |= ImGui::Checkbox("Glossy bubbles", &shibuya::glossy);
-            changed |= ImGui::Checkbox("Bubble animations", &shibuya::motion);
-            changed |= ImGui::Checkbox("Pastel star wallpaper", &shibuya::backdrop);
-            changed |= ImGui::Checkbox("Rotate theme wallpapers", &shibuya::rotate_wallpapers);
+            if(!shibuya::message.empty()) ImGui::TextWrapped("%s",shibuya::message.c_str());
             if (changed) shibuya::save(emuenv.config_path);
-            ImGui::PushStyleColor(ImGuiCol_Text, ink);
             if (ImGui::Button("Next wallpaper")) {
                 if (gui.users[emuenv.io.user_id].use_theme_bg && !gui.theme_backgrounds.empty())
                     gui.current_theme_bg = (gui.current_theme_bg + 1) % gui.theme_backgrounds.size();
@@ -761,7 +823,7 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
             }
             ImGui::SameLine();
             if (ImGui::Button("Done")) ImGui::CloseCurrentPopup();
-            ImGui::PopStyleColor(2);
+            ImGui::PopStyleColor(7);
             ImGui::EndPopup();
         }
         ImGui::SameLine();
@@ -792,8 +854,7 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
                 ImGui::PushID(theme.first.c_str());
                 if (ImGui::Selectable(theme.second.c_str(), gui.users[emuenv.io.user_id].theme_id == theme.first)) {
                     queued_theme = theme.first;
-                    shibuya::backdrop = false;
-                    shibuya::save(emuenv.config_path);
+                    ImGui::CloseCurrentPopup();
                 }
                 ImGui::PopID();
             }
@@ -938,7 +999,7 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
         scroll_type = 0;
     }
 
-    const float grid_pitch_x = SIZE_APP_LIST.x / 5.f;
+    const float grid_pitch_x = SIZE_APP_LIST.x / 5.f * shibuya::spacing;
     const float grid_label_width = grid_pitch_x - 12.f * VIEWPORT_SCALE.x;
     const ImVec2 list_selectable_size(0.f, ICON_SIZE.y + (10.f * VIEWPORT_SCALE.y));
     const ImVec2 SELECTABLE_APP_SIZE = emuenv.cfg.apps_list_grid ? ICON_SIZE : list_selectable_size;
@@ -954,7 +1015,7 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
     }
 
     ImGui::SetWindowFontScale(emuenv.cfg.apps_list_grid ? 0.85f : 1.1f);
-    const float grid_label_height = 2.f * ImGui::GetTextLineHeightWithSpacing();
+    const float grid_label_height = shibuya::labels ? 2.f * ImGui::GetTextLineHeightWithSpacing() * shibuya::label_size_factor : 0.f;
     const float grid_pitch_y = std::max(1.f, (SIZE_APP_LIST.y - 8.f * VIEWPORT_SCALE.y) / 3.f);
     const float grid_top = ImGui::GetCursorPosY() + std::max(0.f, (grid_pitch_y - ICON_SIZE.y - grid_label_height - ImGui::GetStyle().ItemSpacing.y) / 2.f);
     ImGui::PushStyleColor(ImGuiCol_Text, GUI_COLOR_TEXT);
@@ -1048,7 +1109,7 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
             // Keep the original CJK/other-language glyph coverage for non-ASCII titles.
             if (grid && std::all_of(app.stitle.begin(), app.stitle.end(), [](unsigned char c){ return c < 128; }))
                 if (auto *f = shibuya::font(emuenv.current_font_level)) label_font = f;
-            const float label_size = ImGui::GetFontSize();
+            const float label_size = ImGui::GetFontSize() * (grid ? shibuya::label_size_factor : 1.f);
             const auto STITLE_SIZE = label_font->CalcTextSizeA(label_size, FLT_MAX, grid_label_width, app.stitle.c_str());
             const auto item_rect_max = ImGui::GetItemRectMax().y;
 
@@ -1100,31 +1161,23 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
                         const float age = static_cast<float>(ImGui::GetTime() - page_started) - .018f * (index % 10);
                         const float t = shibuya::motion ? std::clamp(age / .25f, 0.f, 1.f) : 1.f;
                         const float ease = 1.f - (1.f-t)*(1.f-t)*(1.f-t);
-                        const float focus_scale = shibuya::motion ? (bubble_pressed ? .95f : focused ? 1.035f : 1.f) : 1.f;
+                        float focus_scale = shibuya::motion ? (bubble_pressed ? .95f : focused ? 1.035f : 1.f) : 1.f;
+                        const float phase=static_cast<float>(ImGui::GetTime())*2.3f+index*.67f;
+                        float float_y=0.f;
+                        if(shibuya::motion) {
+                            if(shibuya::animation==1) float_y=std::sin(phase)*2.5f*unit;
+                            if(shibuya::animation==2 && focused) focus_scale+=.035f*std::sin(phase*1.6f);
+                            if(shibuya::animation==3) float_y=-std::abs(std::sin(phase))*3.5f*unit;
+                        }
                         const float r = ICON_SIZE.x*.5f * (.86f+.14f*ease) * focus_scale;
-                        const ImVec2 center(POS_MIN.x+ICON_SIZE.x*.5f, POS_MIN.y+ICON_SIZE.y*.5f + (1.f-ease)*6.f*unit);
-                        const ImVec2 lo(center.x-r,center.y-r), hi(center.x+r,center.y+r);
-                        const int alpha = static_cast<int>(255.f*(.55f+.45f*ease));
-                        if (shibuya::glossy) {
-                            dl->AddCircleFilled(ImVec2(center.x,center.y+3.f*unit),r+2.f*unit,IM_COL32(0,0,0,52),48);
-                            dl->AddCircleFilled(ImVec2(center.x,center.y+1.5f*unit),r+unit,IM_COL32(0,0,0,28),48);
-                        }
-                        dl->AddImageRounded(apps_icon[app.path],lo,hi,ImVec2(0,0),ImVec2(1,1),IM_COL32(255,255,255,alpha),r,ImDrawFlags_RoundCornersAll);
-                        if (shibuya::glossy) {
-                            // A curved highlight entirely inside the circular icon.
-                            ImVec2 glint[24];
-                            for (int k=0;k<24;++k) {
-                                const float a=6.2831853f*k/24.f;
-                                glint[k]=ImVec2(center.x+std::cos(a)*r*.66f, center.y-r*.43f+std::sin(a)*r*.22f);
-                            }
-                            dl->AddConvexPolyFilled(glint,24,IM_COL32(255,255,255,38));
-                            dl->AddCircle(center,r-.8f*unit,IM_COL32(255,255,255,116),48,1.1f*unit);
-                        }
-                        if (focused) {
-                            const ImU32 ring=ImGui::ColorConvertFloat4ToU32(accent);
-                            dl->AddCircle(center,r+3.f*unit,ring,48,2.f*unit);
-                            if (shibuya::glossy) dl->AddCircle(center,r+6.f*unit,IM_COL32(255,255,255,62),48,1.f*unit);
-                        }
+                        const ImVec2 center(POS_MIN.x+ICON_SIZE.x*.5f, POS_MIN.y+ICON_SIZE.y*.5f + (1.f-ease)*6.f*unit+float_y);
+                        const float fade=.55f+.45f*ease;
+                        const float ir=r*(shibuya::glossy ? shibuya::inset : 1.f);
+                        const ImVec2 lo(center.x-ir,center.y-ir), hi(center.x+ir,center.y+ir);
+                        shibuya::glass_base(dl,center,r,unit,accent,fade);
+                        dl->AddImageRounded(apps_icon[app.path],lo,hi,ImVec2(0,0),ImVec2(1,1),shibuya::rgba(1,1,1,fade),ir,ImDrawFlags_RoundCornersAll);
+                        shibuya::glass_top(dl,center,r,unit,accent,fade,focused);
+                        if(focused && !shibuya::glossy) dl->AddCircle(center,r+3.f*unit,ImGui::ColorConvertFloat4ToU32(accent),48,2.f*unit);
                     }
                 }
 
@@ -1186,13 +1239,14 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
                 ImGui::Selectable(app.title.c_str(), false, ImGuiSelectableFlags_None, list_selectable_size);
                 ImGui::PopStyleColor();
                 ImGui::PopStyleVar();
-            } else {
+            } else if (shibuya::labels) {
                 // Render a centered, two-line label with a subtle contrasting shadow.
                 const float label_width = std::min(STITLE_SIZE.x, grid_label_width);
                 ImGui::SetCursorPos(ImVec2(GRID_INIT_POS - label_width / 2.f, POS_ICON.y + ICON_SIZE.y + ImGui::GetStyle().ItemSpacing.y));
                 const auto text_pos = ImGui::GetCursorScreenPos();
-                const auto text_color = shibuya::backdrop ? ink : (gui.current_theme_bg < gui.theme_backgrounds_font_color.size() && gui.users[emuenv.io.user_id].use_theme_bg ? gui.theme_backgrounds_font_color[gui.current_theme_bg] : GUI_COLOR_TEXT);
-                const ImU32 shadow_color = (text_color.x + text_color.y + text_color.z > 1.5f) ? IM_COL32(0, 0, 0, 180) : IM_COL32(255, 255, 255, 160);
+                const auto text_color = shibuya::custom_label ? ImVec4(shibuya::label_rgb[0],shibuya::label_rgb[1],shibuya::label_rgb[2],1.f) : shibuya::backdrop ? ink : (gui.current_theme_bg < gui.theme_backgrounds_font_color.size() && gui.users[emuenv.io.user_id].use_theme_bg ? gui.theme_backgrounds_font_color[gui.current_theme_bg] : GUI_COLOR_TEXT);
+                const float contrast = (text_color.x + text_color.y + text_color.z > 1.5f) ? 0.f : 1.f;
+                const ImU32 shadow_color = shibuya::rgba(contrast,contrast,contrast,shibuya::label_shadow*.9f);
                 auto *draw_list = ImGui::GetWindowDrawList();
                 draw_list->PushClipRect(ImVec2(text_pos.x - 2.f, text_pos.y - 2.f), ImVec2(text_pos.x + grid_label_width + 2.f, text_pos.y + grid_label_height), true);
                 draw_list->AddText(label_font, label_size, ImVec2(text_pos.x + 1.f, text_pos.y + 1.f), shadow_color, app.stitle.c_str(), nullptr, grid_label_width);
