@@ -17,6 +17,7 @@
 
 #include "private.h"
 #include "shibuya_style.h"
+#include "shibuya_layout.h"
 #include <cmath>
 #include <cfloat>
 #include <pugixml.hpp>
@@ -432,51 +433,9 @@ static std::string get_label_name(GuiState &gui, const SortType &type) {
 static std::string first_visible_app, current_selected_app;
 
 // Shibuya grid: repeating 3-4-3 rows, with a half-column stagger.
-struct ShibuyaGridSlot {
-    int32_t row;
-    int32_t column;
-    int32_t columns;
-};
-
-static ShibuyaGridSlot shibuya_grid_slot(int32_t index) {
-    const int32_t group = index / 10;
-    const int32_t slot = index % 10;
-    if (slot < 3)
-        return { group * 3, slot, 3 };
-    if (slot < 7)
-        return { group * 3 + 1, slot - 3, 4 };
-    return { group * 3 + 2, slot - 7, 3 };
-}
-
-static int32_t shibuya_grid_horizontal_position(const ShibuyaGridSlot &slot, int32_t index, int32_t last_index) {
-    const int32_t row_start = index - slot.column;
-    const int32_t occupied = std::min(slot.columns, last_index - row_start + 1);
-    return 2 * slot.column - (occupied - 1);
-}
-
-static int32_t shibuya_grid_vertical_neighbor(int32_t index, int32_t last_index, int32_t direction) {
-    const auto current = shibuya_grid_slot(index);
-    const int32_t target_row = current.row + direction;
-    const int32_t target_x = shibuya_grid_horizontal_position(current, index, last_index);
-    int32_t best = index;
-    int32_t best_distance = 100;
-    for (int32_t i = std::max(0, index - 7); i <= std::min(last_index, index + 7); ++i) {
-        const auto candidate = shibuya_grid_slot(i);
-        if (candidate.row != target_row)
-            continue;
-        const int32_t delta = shibuya_grid_horizontal_position(candidate, i, last_index) - target_x;
-        const int32_t distance = delta < 0 ? -delta : delta;
-        if (distance < best_distance) {
-            best = i;
-            best_distance = distance;
-        }
-    }
-    return best;
-}
-
 static std::vector<std::string> apps_list_filtered;
 void browse_home_apps_list(GuiState &gui, EmuEnvState &emuenv, const uint32_t button) {
-    if (apps_list_filtered.empty())
+    if (apps_list_filtered.empty() || (emuenv.cfg.apps_list_grid && shibuya_layout::editing))
         return;
 
     // When user press a button, enable navigation by buttons
@@ -513,28 +472,27 @@ void browse_home_apps_list(GuiState &gui, EmuEnvState &emuenv, const uint32_t bu
     switch (button) {
     case SCE_CTRL_UP:
         if (emuenv.cfg.apps_list_grid) {
-            current_selected_app = apps_list_filtered[shibuya_grid_vertical_neighbor(current_selected_app_index, apps_list_filtered_size, -1)];
+            current_selected_app = shibuya_layout::neighbor(current_selected_app, 0, -1);
         } else
             current_selected_app = prev_filtered_app;
         break;
     case SCE_CTRL_RIGHT:
         if (emuenv.cfg.apps_list_grid) {
-            if (current_selected_app_index == apps_list_filtered_size || shibuya_grid_slot(current_selected_app_index).column + 1 == shibuya_grid_slot(current_selected_app_index).columns)
-                switch_to_first_live_area_open_app();
-            else
-                current_selected_app = next_filtered_app;
+            const auto next = shibuya_layout::neighbor(current_selected_app, 1, 0);
+            if (next == current_selected_app) switch_to_first_live_area_open_app();
+            else current_selected_app = next;
         } else
             switch_to_first_live_area_open_app();
         break;
     case SCE_CTRL_DOWN:
         if (emuenv.cfg.apps_list_grid) {
-            current_selected_app = apps_list_filtered[shibuya_grid_vertical_neighbor(current_selected_app_index, apps_list_filtered_size, 1)];
+            current_selected_app = shibuya_layout::neighbor(current_selected_app, 0, 1);
         } else
             current_selected_app = next_filtered_app;
         break;
     case SCE_CTRL_LEFT:
-        if (emuenv.cfg.apps_list_grid && shibuya_grid_slot(current_selected_app_index).column != 0)
-            current_selected_app = prev_filtered_app;
+        if (emuenv.cfg.apps_list_grid)
+            current_selected_app = shibuya_layout::neighbor(current_selected_app, -1, 0);
         break;
     case SCE_CTRL_R1:
         gui.live_area_app_current_open = std::min(gui.live_area_app_current_open + 1, static_cast<int32_t>(gui.live_area_current_open_apps_list.size() - 1));
@@ -579,6 +537,12 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
     static ImVec2 swipe_origin;
     static std::string queued_theme;
     static std::vector<std::pair<std::string, std::string>> themes;
+    static std::vector<shibuya_layout::Cell> layout_cells;
+    static std::string press_candidate, layout_message;
+    static ImVec2 press_origin, drag_offset;
+    static double press_started = 0.0;
+    static bool drag_moved = false, drag_had_position = false;
+    static shibuya_layout::Placement drag_original;
     const bool grid = emuenv.cfg.apps_list_grid;
     shibuya::load(emuenv.config_path);
 
@@ -603,6 +567,12 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
         queued_theme.clear();
     }
     shibuya::switch_profile(emuenv.config_path, gui.users[emuenv.io.user_id].theme_id.empty() ? std::string("default") : gui.users[emuenv.io.user_id].theme_id);
+    const auto &theme_id = gui.users[emuenv.io.user_id].theme_id;
+    if (shibuya_layout::switch_to(emuenv.config_path, emuenv.io.user_id + "|" + (theme_id.empty() ? std::string("default") : theme_id))) {
+        page = 0; layout_cells.clear(); press_candidate.clear(); layout_message.clear();
+    }
+    if (!grid) { shibuya_layout::editing = false; shibuya_layout::dragging.clear(); press_candidate.clear(); }
+    const auto save_layout = [&]() { if (!shibuya_layout::save(emuenv.config_path)) layout_message = "Could not save layout"; };
     const auto accent = shibuya::accent(gui.information_bar_color.bar);
     const auto ink = shibuya::ink(accent);
 
@@ -731,7 +701,8 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
     const float last_time_size = (ImGui::CalcTextSize(last_time_label.c_str()).x) + (38.f * VIEWPORT_SCALE.x);
     // A compact home toolbar: all advanced controls stay available.
     if (grid) {
-        ImFont *soft_font = shibuya::font(emuenv.current_font_level);
+        // Keep controls legible even when a thin display font is chosen for labels.
+        ImFont *soft_font = shibuya::choice_font(1, emuenv.current_font_level);
         if (soft_font) ImGui::PushFont(soft_font);
         ImGui::SetCursorPos(ImVec2(12.f * VIEWPORT_SCALE.x, 4.f * VIEWPORT_SCALE.y));
         if (ImGui::Button(shibuya_toolbar_open ? "Hide menu##shibuya" : "Menu##shibuya"))
@@ -748,7 +719,7 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
             ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, shibuya::lighten(accent,.25f));
             ImGui::PushStyleColor(ImGuiCol_CheckMark, accent);
             bool changed = false;
-            ImGui::TextUnformatted("Shibuya / Crystal & Couture");
+            ImGui::TextUnformatted("Shibuya / LiveArea Freedom");
             // Real-time preview uses the same glass renderer as the home screen.
             const ImVec2 preview_origin=ImGui::GetCursorScreenPos();
             const float pr=26.f*unit;
@@ -844,6 +815,51 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
             } catch (const std::exception &e) { LOG_WARN("Shibuya theme listing: {}", e.what()); }
             std::sort(themes.begin()+1, themes.end(), [](const auto &a, const auto &b) { return a.second < b.second; });
             ImGui::OpenPopup("##shibuya_themes");
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(shibuya_layout::editing ? "Done##layout" : "Layout##layout")) {
+            shibuya_layout::editing = !shibuya_layout::editing;
+            gui.is_nav_button = false;
+            shibuya_layout::dragging.clear(); press_candidate.clear();
+            if (!shibuya_layout::editing) save_layout();
+        }
+        if (shibuya_layout::editing) {
+            ImGui::SameLine();
+            if (ImGui::Button("Arrange##layout")) ImGui::OpenPopup("##layout_tools");
+            if (ImGui::BeginPopup("##layout_tools")) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(.96f,.96f,1.f,1.f));
+                ImGui::TextWrapped("Drag a bubble to place it. Tap a bubble to select it. Done locks the layout.");
+                if (ImGui::Checkbox("Snap to grid", &shibuya_layout::snap)) save_layout();
+                ImGui::TextWrapped("Layouts are saved for this theme. Use page arrows while editing.");
+                if (!shibuya_layout::selected.empty()) {
+                    ImGui::Text("Selected: %s", shibuya_layout::selected.c_str());
+                    const auto *cell = shibuya_layout::find(layout_cells, shibuya_layout::selected);
+                    // Page transfer is disabled when a filter hides any apps: capacity must be known.
+                    const auto total = gui.app_selector.user_apps.size() + (emuenv.cfg.display_system_apps ? gui.app_selector.sys_apps.size() : 0);
+                    const bool all_visible = total == layout_cells.size();
+                    if (!all_visible) ImGui::TextWrapped("Clear search/filters before moving between pages.");
+                    if (cell && all_visible) {
+                        if (ImGui::Button("Move to previous page")) {
+                            if (shibuya_layout::move_page(layout_cells, shibuya_layout::selected, cell->page-1)) { page=cell->page-1; save_layout(); ImGui::CloseCurrentPopup(); }
+                            else layout_message="No room on previous page";
+                        }
+                        if (ImGui::Button("Move to next page")) {
+                            if (shibuya_layout::move_page(layout_cells, shibuya_layout::selected, cell->page+1)) { page=cell->page+1; save_layout(); ImGui::CloseCurrentPopup(); }
+                            else layout_message="No room on next page";
+                        }
+                    }
+                    if (ImGui::Button("Reset selected position")) {
+                        auto it=shibuya_layout::positions.find(shibuya_layout::selected);
+                        if(it!=shibuya_layout::positions.end()) {it->second.x=it->second.y=-1.f;save_layout();}
+                    }
+                }
+                if (ImGui::Button("Reset this theme layout")) {
+                    shibuya_layout::positions.clear(); shibuya_layout::selected.clear(); shibuya_layout::dragging.clear(); page=0; save_layout(); ImGui::CloseCurrentPopup();
+                }
+                if (!layout_message.empty()) ImGui::TextWrapped("%s",layout_message.c_str());
+                ImGui::PopStyleColor();
+                ImGui::EndPopup();
+            }
         }
         if (soft_font) ImGui::PopFont();
         if (ImGui::BeginPopup("##shibuya_themes")) {
@@ -1037,15 +1053,16 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
     };
     if (emuenv.cfg.display_system_apps) collect(gui.app_selector.sys_apps, filtered_system);
     collect(gui.app_selector.user_apps, filtered_user);
-    const int count = static_cast<int>(apps_list_filtered.size());
-    const int page_count = std::max(1, (count + 9) / 10);
+    layout_cells = grid ? shibuya_layout::assign(apps_list_filtered) : std::vector<shibuya_layout::Cell>{};
+    const int page_count = grid ? shibuya_layout::page_count(layout_cells) : 1;
     page = std::clamp(page, 0, page_count - 1);
     bool swipe_consumed = false;
     if (grid) {
         ImGui::SetScrollY(0.f);
-        if (gui.is_nav_button) {
-            const int index = vector_utils::find_index(apps_list_filtered, current_selected_app);
-            if (index >= 0) page = index / 10;
+        if (shibuya_layout::editing) {
+            gui.is_nav_button = false; swipe_tracking = false;
+        } else if (gui.is_nav_button) {
+            if (const auto *cell = shibuya_layout::find(layout_cells,current_selected_app)) page=cell->page;
             swipe_tracking = false;
         } else {
             const bool hover = ImGui::IsWindowHovered();
@@ -1068,16 +1085,64 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
         }
     }
     if (drawn_page != page) { drawn_page = page; page_started = ImGui::GetTime(); }
+    const auto cursor_screen = ImGui::GetCursorScreenPos();
+    const auto cursor_local = ImGui::GetCursorPos();
+    const ImVec2 layout_origin(cursor_screen.x-cursor_local.x,cursor_screen.y-cursor_local.y);
+    const float half_icon=ICON_SIZE.x*.5f;
+    const float margin_x=std::max(half_icon,shibuya::labels?grid_label_width*.5f:0.f)+4.f*unit;
+    const float margin_y=half_icon+4.f*unit;
+    const float span_x=std::max(1.f,SIZE_APP_LIST.x-2.f*margin_x);
+    const float span_y=std::max(1.f,SIZE_APP_LIST.y-2.f*margin_y-grid_label_height-ImGui::GetStyle().ItemSpacing.y-4.f*unit);
+    const auto position_for = [&](const shibuya_layout::Cell &cell) {
+        const int row=cell.slot<3?0:cell.slot<7?1:2;
+        const int base=row==0?0:row==1?3:7;
+        const float x=SIZE_APP_LIST.x*.5f+grid_pitch_x*(cell.slot-base-(cell.row_count-1)*.5f);
+        const float y=grid_top+row*grid_pitch_y+half_icon;
+        auto it=shibuya_layout::positions.find(cell.id);
+        if(it!=shibuya_layout::positions.end() && it->second.x>=0.f && it->second.y>=0.f)
+            return ImVec2(margin_x+it->second.x*span_x,margin_y+it->second.y*span_y);
+        return ImVec2(x,y);
+    };
+    if (grid && shibuya_layout::editing && !shibuya_layout::dragging.empty()) {
+        if (const auto *cell=shibuya_layout::find(layout_cells,shibuya_layout::dragging); cell && cell->page==page) {
+            const auto m=ImGui::GetIO().MousePos;
+            const float dx=m.x-press_origin.x,dy=m.y-press_origin.y;
+            if ((ImGui::IsMouseDown(0) || ImGui::IsMouseReleased(0)) && dx*dx+dy*dy>16.f*unit*unit) drag_moved=true;
+            if (drag_moved && (ImGui::IsMouseDown(0) || ImGui::IsMouseReleased(0))) {
+                const auto q=shibuya_layout::coordinate((m.x-layout_origin.x-drag_offset.x-margin_x)/span_x,(m.y-layout_origin.y-drag_offset.y-margin_y)/span_y,shibuya_layout::snap);
+                auto &p=shibuya_layout::positions[cell->id]; p.x=q.x;p.y=q.y;
+            }
+        }
+        if (!ImGui::IsMouseDown(0)) {
+            if (drag_moved) {
+                bool overlap=false;
+                if (const auto *moved=shibuya_layout::find(layout_cells,shibuya_layout::dragging)) {
+                    const auto p=position_for(*moved);
+                    for (const auto &other:layout_cells) if(other.page==moved->page && other.id!=moved->id) {
+                        const auto q=position_for(other);const float dx=p.x-q.x,dy=p.y-q.y;
+                        if(dx*dx+dy*dy<ICON_SIZE.x*ICON_SIZE.x*.84f) {overlap=true;break;}
+                    }
+                }
+                if(overlap) {
+                    if(drag_had_position) shibuya_layout::positions[shibuya_layout::dragging]=drag_original;
+                    else shibuya_layout::positions.erase(shibuya_layout::dragging);
+                    layout_message="Drop cancelled: bubbles need a little space.";
+                } else {layout_message.clear();save_layout();}
+            }
+            shibuya_layout::dragging.clear();press_candidate.clear();drag_moved=false;
+        }
+    }
+    shibuya_layout::navigation.clear();
+    if (grid) for (const auto &cell:layout_cells) {const auto p=position_for(cell);shibuya_layout::navigation.push_back({cell.id,cell.page,{p.x/std::max(1.f,SIZE_APP_LIST.x),p.y/std::max(1.f,SIZE_APP_LIST.y)}});}
     int display_index = 0;
     const auto display_app = [&](const std::vector<gui::App> &apps_list, std::map<std::string, ImGui_Texture> &apps_icon) {
         for (const auto &app : apps_list) {
             const int index = display_index++;
-            if (grid && index / 10 != page) continue;
-            const auto slot = shibuya_grid_slot(index);
-            const float GRID_INIT_POS = SIZE_APP_LIST.x / 2.f + 0.5f * grid_pitch_x * shibuya_grid_horizontal_position(slot, index, count - 1);
+            if (grid && layout_cells[index].page != page) continue;
+            const auto center_pos = grid ? position_for(layout_cells[index]) : ImVec2(0.f,0.f);
+            const float GRID_INIT_POS = center_pos.x;
             const float GRID_ICON_POS = GRID_INIT_POS - ICON_SIZE.x / 2.f;
-            if (grid)
-                ImGui::SetCursorPos(ImVec2(GRID_ICON_POS, grid_top + (slot.row % 3) * grid_pitch_y));
+            if (grid) ImGui::SetCursorPos(ImVec2(GRID_ICON_POS, center_pos.y-half_icon));
             const auto POS_ICON = ImGui::GetCursorPos();
             ImGui::PushID(app.path.c_str());
 
@@ -1097,14 +1162,32 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
             const bool bubble_hover = ImGui::IsItemHovered();
             const bool bubble_pressed = ImGui::IsItemActive();
             if (grid) ImGui::PopStyleColor(3);
-            if (activated && !swipe_consumed) {
+            if (grid) {
+                const auto mouse=ImGui::GetIO().MousePos;
+                if (bubble_hover && ImGui::IsMouseClicked(0)) {
+                    press_candidate=app.path; press_origin=mouse; press_started=ImGui::GetTime(); drag_moved=false;
+                    drag_offset=ImVec2(mouse.x-layout_origin.x-center_pos.x,mouse.y-layout_origin.y-center_pos.y);
+                    const auto original=shibuya_layout::positions.find(app.path);
+                    drag_had_position=original!=shibuya_layout::positions.end();
+                    if(drag_had_position) drag_original=original->second;
+                    if (shibuya_layout::editing) {shibuya_layout::selected=app.path; shibuya_layout::dragging=app.path;}
+                }
+                if (!shibuya_layout::editing && press_candidate==app.path && bubble_pressed && ImGui::IsMouseDown(0)) {
+                    const float dx=mouse.x-press_origin.x,dy=mouse.y-press_origin.y;
+                    if (ImGui::GetTime()-press_started>=.48 && dx*dx+dy*dy<100.f*unit*unit) {
+                        shibuya_layout::editing=true; gui.is_nav_button=false; swipe_tracking=false;
+                        shibuya_layout::selected=app.path; shibuya_layout::dragging=app.path;
+                    }
+                }
+            }
+            if (activated && !swipe_consumed && !(grid && shibuya_layout::editing)) {
                 selected_app.clear();
                 pre_load_app(gui, emuenv, emuenv.cfg.show_live_area_screen, app.path);
             }
-            if (!gui.configuration_menu.custom_settings_dialog && (bubble_hover || is_current_app_selected))
-                emuenv.app_path = app.path;
-            if (emuenv.app_path == app.path)
-                draw_app_context_menu(gui, emuenv, app.path);
+            if (!(grid && shibuya_layout::editing)) {
+                if (!gui.configuration_menu.custom_settings_dialog && (bubble_hover || is_current_app_selected)) emuenv.app_path = app.path;
+                if (emuenv.app_path == app.path) draw_app_context_menu(gui, emuenv, app.path);
+            }
             ImFont *label_font = ImGui::GetFont();
             // Keep the original CJK/other-language glyph coverage for non-ASCII titles.
             if (grid && std::all_of(app.stitle.begin(), app.stitle.end(), [](unsigned char c){ return c < 128; }))
@@ -1157,14 +1240,15 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
                     if (!grid) {
                         dl->AddImageRounded(apps_icon[app.path], POS_MIN, POS_MAX, ImVec2(0,0), ImVec2(1,1), IM_COL32_WHITE, ICON_SIZE.x*.5f, ImDrawFlags_RoundCornersAll);
                     } else {
-                        const bool focused = bubble_hover || is_current_app_selected || selected_app == app.path;
+                        const bool focused = bubble_hover || is_current_app_selected || selected_app == app.path || (shibuya_layout::editing && shibuya_layout::selected==app.path);
                         const float age = static_cast<float>(ImGui::GetTime() - page_started) - .018f * (index % 10);
-                        const float t = shibuya::motion ? std::clamp(age / .25f, 0.f, 1.f) : 1.f;
+                        const bool animate=shibuya::motion && !shibuya_layout::editing;
+                        const float t = animate ? std::clamp(age / .25f, 0.f, 1.f) : 1.f;
                         const float ease = 1.f - (1.f-t)*(1.f-t)*(1.f-t);
-                        float focus_scale = shibuya::motion ? (bubble_pressed ? .95f : focused ? 1.035f : 1.f) : 1.f;
+                        float focus_scale = animate ? (bubble_pressed ? .95f : focused ? 1.035f : 1.f) : 1.f;
                         const float phase=static_cast<float>(ImGui::GetTime())*2.3f+index*.67f;
                         float float_y=0.f;
-                        if(shibuya::motion) {
+                        if(animate) {
                             if(shibuya::animation==1) float_y=std::sin(phase)*2.5f*unit;
                             if(shibuya::animation==2 && focused) focus_scale+=.035f*std::sin(phase*1.6f);
                             if(shibuya::animation==3) float_y=-std::abs(std::sin(phase))*3.5f*unit;
@@ -1178,12 +1262,13 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
                         dl->AddImageRounded(apps_icon[app.path],lo,hi,ImVec2(0,0),ImVec2(1,1),shibuya::rgba(1,1,1,fade),ir,ImDrawFlags_RoundCornersAll);
                         shibuya::glass_top(dl,center,r,unit,accent,fade,focused);
                         if(focused && !shibuya::glossy) dl->AddCircle(center,r+3.f*unit,ImGui::ColorConvertFloat4ToU32(accent),48,2.f*unit);
+                        if(shibuya_layout::editing && shibuya_layout::selected==app.path) dl->AddCircle(center,r+4.f*unit,shibuya::rgba(accent.x,accent.y,accent.z,1.f),48,2.4f*unit);
                     }
                 }
 
                 // Draw the custom config button
                 const auto IS_CUSTOM_CONFIG = fs::exists(emuenv.config_path / "config" / fmt::format("config_{}.xml", app.path));
-                if (IS_CUSTOM_CONFIG) {
+                if (IS_CUSTOM_CONFIG && !(grid && shibuya_layout::editing)) {
                     if (emuenv.cfg.apps_list_grid)
                         ImGui::SetCursorPosX(GRID_ICON_POS);
                     ImGui::SetCursorPosY(POS_ICON.y + ICON_SIZE.y - ImGui::GetFontSize() - (7.8f * emuenv.manual_dpi_scale));
@@ -1244,13 +1329,17 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
                 const float label_width = std::min(STITLE_SIZE.x, grid_label_width);
                 ImGui::SetCursorPos(ImVec2(GRID_INIT_POS - label_width / 2.f, POS_ICON.y + ICON_SIZE.y + ImGui::GetStyle().ItemSpacing.y));
                 const auto text_pos = ImGui::GetCursorScreenPos();
-                const auto text_color = shibuya::custom_label ? ImVec4(shibuya::label_rgb[0],shibuya::label_rgb[1],shibuya::label_rgb[2],1.f) : shibuya::backdrop ? ink : (gui.current_theme_bg < gui.theme_backgrounds_font_color.size() && gui.users[emuenv.io.user_id].use_theme_bg ? gui.theme_backgrounds_font_color[gui.current_theme_bg] : GUI_COLOR_TEXT);
+                const ImVec4 text_color = shibuya::custom_label ? ImVec4(shibuya::label_rgb[0],shibuya::label_rgb[1],shibuya::label_rgb[2],1.f) : shibuya::backdrop ? ink : ImVec4(.94f,.97f,1.f,1.f);
                 const float contrast = (text_color.x + text_color.y + text_color.z > 1.5f) ? 0.f : 1.f;
                 const ImU32 shadow_color = shibuya::rgba(contrast,contrast,contrast,shibuya::label_shadow*.9f);
                 auto *draw_list = ImGui::GetWindowDrawList();
                 draw_list->PushClipRect(ImVec2(text_pos.x - 2.f, text_pos.y - 2.f), ImVec2(text_pos.x + grid_label_width + 2.f, text_pos.y + grid_label_height), true);
-                draw_list->AddText(label_font, label_size, ImVec2(text_pos.x + 1.f, text_pos.y + 1.f), shadow_color, app.stitle.c_str(), nullptr, grid_label_width);
-                draw_list->AddText(label_font, label_size, text_pos, ImGui::GetColorU32(text_color), app.stitle.c_str(), nullptr, grid_label_width);
+                const float stroke=std::max(.8f,unit*1.05f);
+                for(int dy=-1;dy<=1;++dy) for(int dx=-1;dx<=1;++dx) if(dx||dy)
+                    draw_list->AddText(label_font,label_size,ImVec2(text_pos.x+dx*stroke,text_pos.y+dy*stroke),shadow_color,app.stitle.c_str(),nullptr,grid_label_width);
+                const ImU32 solid=ImGui::ColorConvertFloat4ToU32(text_color);
+                draw_list->AddText(label_font,label_size,ImVec2(text_pos.x+.32f*unit,text_pos.y),solid,app.stitle.c_str(),nullptr,grid_label_width);
+                draw_list->AddText(label_font,label_size,text_pos,solid,app.stitle.c_str(),nullptr,grid_label_width);
                 draw_list->PopClipRect();
             }
             if (!emuenv.cfg.apps_list_grid)
@@ -1267,6 +1356,7 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
     display_app(filtered_user, gui.app_selector.user_apps_icon);
 
     if (grid) {
+        if(!ImGui::IsMouseDown(0)) press_candidate.clear();
         // The home page is a fixed viewport, not a continuous scrolling list.
         ImGui::SetCursorPos(ImVec2(1.f, std::max(1.f, SIZE_APP_LIST.y - 10.f * VIEWPORT_SCALE.y)));
         ImGui::Dummy(ImVec2(1.f, 1.f));
@@ -1279,11 +1369,11 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
     if (grid && page_count > 1) {
         // Buttons provide a second route to paging if a touch swipe is awkward.
         ImGui::SetCursorPos(ImVec2(VIEWPORT_SIZE.x - 228.f * VIEWPORT_SCALE.x, 4.f * VIEWPORT_SCALE.y));
-        if (ImGui::Button("<##page_prev")) { page = std::max(0, page-1); gui.is_nav_button = false; }
+        if (ImGui::Button("<##page_prev")) { page = std::max(0, page-1); gui.is_nav_button = false; shibuya_layout::dragging.clear(); press_candidate.clear(); }
         ImGui::SameLine();
         ImGui::TextColored(accent, "%d / %d", page+1, page_count);
         ImGui::SameLine();
-        if (ImGui::Button(">##page_next")) { page = std::min(page_count-1, page+1); gui.is_nav_button = false; }
+        if (ImGui::Button(">##page_next")) { page = std::min(page_count-1, page+1); gui.is_nav_button = false; shibuya_layout::dragging.clear(); press_candidate.clear(); }
         auto *dl = ImGui::GetWindowDrawList();
         const float d = 12.f*unit;
         const int shown = std::min(page_count, 9);
@@ -1324,7 +1414,7 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
     }
 
     // Set arrow position of middle
-    if (!gui.live_area_current_open_apps_list.empty()) {
+    if (!gui.live_area_current_open_apps_list.empty() && !(grid && shibuya_layout::editing)) {
         const auto ARROW_CENTER_HEIGHT_POS = VIEWPORT_SIZE.y - (250.f * VIEWPORT_SCALE.y);
         const auto ARROW_CENTER = ImVec2(ARROW_DRAW_WIDTH_POS, VIEWPORT_POS.y + ARROW_CENTER_HEIGHT_POS);
         window_draw_list->AddTriangleFilled(
