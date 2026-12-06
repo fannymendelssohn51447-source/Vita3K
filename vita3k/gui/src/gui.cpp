@@ -16,6 +16,7 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 #include "private.h"
+#include "shibuya_style.h"
 
 #include <gui/functions.h>
 
@@ -208,6 +209,7 @@ static void init_font(GuiState &gui, EmuEnvState &emuenv) {
     io.Fonts->TexDesiredWidth = max_texture_size;
 
     for (int font_scale_count = std::size(FontScaleCandidates); font_scale_count > 0; font_scale_count--) {
+        shibuya::fonts.assign(font_scale_count, nullptr);
         for (int i = 0; i < font_scale_count; i++) {
             float scale = FontScaleCandidates[i];
 
@@ -225,6 +227,24 @@ static void init_font(GuiState &gui, EmuEnvState &emuenv) {
 #endif
 
             // Set Fw font paths
+#ifdef __ANDROID__
+            const char *soft_paths[] = {
+                "/system/fonts/Roboto-Regular.ttf",
+                "/system/fonts/RobotoStatic-Regular.ttf",
+                "/system/fonts/RobotoFlex-Regular.ttf",
+                "/system/fonts/NotoSans-Regular.ttf"
+            };
+            for (const auto *path : soft_paths) {
+                if (!fs::exists(path)) continue;
+                ImFontConfig soft_config{};
+                soft_config.SizePixels = 19.2f;
+                soft_config.OversampleH = 2;
+                soft_config.OversampleV = 2;
+                soft_config.RasterizerDensity = scale;
+                shibuya::fonts[i] = io.Fonts->AddFontFromFileTTF(path, soft_config.SizePixels, &soft_config, io.Fonts->GetGlyphRangesDefault());
+                if (shibuya::fonts[i]) break;
+            }
+#endif
             const auto fw_font_path{ emuenv.pref_path / "sa0/data/font/pvf" };
             const auto latin_fw_font_path{ fw_font_path / "ltn0.pvf" };
 

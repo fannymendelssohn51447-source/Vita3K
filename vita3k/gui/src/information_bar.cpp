@@ -16,6 +16,7 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 #include "private.h"
+#include "shibuya_style.h"
 
 #include <gui/functions.h>
 
@@ -562,8 +563,11 @@ void draw_information_bar(GuiState &gui, EmuEnvState &emuenv) {
     const auto is_12_hour_format = emuenv.cfg.sys_time_format == SCE_SYSTEM_PARAM_TIME_FORMAT_12HOUR;
     const auto is_notif_pos = !gui.vita_area.start_screen && (gui.vita_area.live_area_screen || gui.vita_area.home_screen) ? 78.f * SCALE.x : 0.f;
     const auto is_theme_color = gui.vita_area.home_screen || gui.vita_area.live_area_screen || gui.vita_area.start_screen;
-    const auto indicator_color = gui.information_bar_color.indicator;
-    const auto bar_color = gui.information_bar_color.bar;
+    const bool shibuya_bar = is_theme_color && emuenv.cfg.apps_list_grid;
+    const auto original_bar = gui.information_bar_color.bar;
+    const auto original_indicator = gui.information_bar_color.indicator;
+    const auto indicator_color = shibuya_bar ? shibuya::indicator(original_bar, original_indicator) : original_indicator;
+    const auto bar_color = shibuya_bar ? shibuya::bar(original_bar) : original_bar;
 
     ImGui::SetNextWindowPos(ImVec2(0, 0), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(ImGui::GetIO().DisplaySize.x, VIEWPORT_POS.y + INFO_BAR_SIZE.y), ImGuiCond_Always);

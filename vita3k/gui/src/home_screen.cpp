@@ -16,6 +16,10 @@
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
 #include "private.h"
+#include "shibuya_style.h"
+#include <cmath>
+#include <cfloat>
+#include <pugixml.hpp>
 
 #include <app/functions.h>
 #include <compat/functions.h>
@@ -28,6 +32,7 @@
 #include <kernel/state.h>
 
 #include <util/log.h>
+#include <util/fs.h>
 #include <util/safe_time.h>
 #include <util/string_utils.h>
 #include <util/vector_utils.h>
@@ -443,21 +448,23 @@ static ShibuyaGridSlot shibuya_grid_slot(int32_t index) {
     return { group * 3 + 2, slot - 7, 3 };
 }
 
-static int32_t shibuya_grid_horizontal_position(const ShibuyaGridSlot &slot) {
-    return 2 * slot.column - (slot.columns - 1);
+static int32_t shibuya_grid_horizontal_position(const ShibuyaGridSlot &slot, int32_t index, int32_t last_index) {
+    const int32_t row_start = index - slot.column;
+    const int32_t occupied = std::min(slot.columns, last_index - row_start + 1);
+    return 2 * slot.column - (occupied - 1);
 }
 
 static int32_t shibuya_grid_vertical_neighbor(int32_t index, int32_t last_index, int32_t direction) {
     const auto current = shibuya_grid_slot(index);
     const int32_t target_row = current.row + direction;
-    const int32_t target_x = shibuya_grid_horizontal_position(current);
+    const int32_t target_x = shibuya_grid_horizontal_position(current, index, last_index);
     int32_t best = index;
     int32_t best_distance = 100;
     for (int32_t i = std::max(0, index - 7); i <= std::min(last_index, index + 7); ++i) {
         const auto candidate = shibuya_grid_slot(i);
         if (candidate.row != target_row)
             continue;
-        const int32_t delta = shibuya_grid_horizontal_position(candidate) - target_x;
+        const int32_t delta = shibuya_grid_horizontal_position(candidate, i, last_index) - target_x;
         const int32_t distance = delta < 0 ? -delta : delta;
         if (distance < best_distance) {
             best = i;
@@ -565,6 +572,38 @@ void select_app(GuiState &gui, const std::string &title_id) {
 void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
     constexpr ImU32 ARROW_COLOR = 0xFFFFFFFF; // White
     static int scroll_type;
+    static int page = 0, drawn_page = -1;
+    static double page_started = 0.0;
+    static bool shibuya_toolbar_open = false;
+    static bool swipe_tracking = false;
+    static ImVec2 swipe_origin;
+    static std::string queued_theme;
+    static std::vector<std::pair<std::string, std::string>> themes;
+    const bool grid = emuenv.cfg.apps_list_grid;
+    shibuya::load(emuenv.config_path);
+
+    // Theme textures must be swapped before any draw commands for this frame.
+    if (!queued_theme.empty()) {
+        auto &user = gui.users[emuenv.io.user_id];
+        const auto previous = user.theme_id;
+        if (queued_theme != previous || !user.use_theme_bg) {
+            const bool ok = init_theme(gui, emuenv, queued_theme);
+            if (ok || queued_theme == "default") {
+                user.theme_id = queued_theme;
+                user.use_theme_bg = ok;
+                user.start_path.clear();
+                user.start_type = queued_theme == "default" ? "default" : "theme";
+                init_theme_start_background(gui, emuenv, queued_theme);
+                save_user(gui, emuenv, emuenv.io.user_id);
+            } else {
+                init_theme(gui, emuenv, previous.empty() ? "default" : previous);
+            }
+            last_time["home"] = 0;
+        }
+        queued_theme.clear();
+    }
+    const auto accent = shibuya::accent(gui.information_bar_color.bar);
+    const auto ink = shibuya::ink(accent);
 
     const ImVec2 VIEWPORT_POS(emuenv.logical_viewport_pos.x, emuenv.logical_viewport_pos.y);
     const ImVec2 VIEWPORT_SIZE(emuenv.logical_viewport_size.x, emuenv.logical_viewport_size.y);
@@ -582,6 +621,18 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
     auto flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoSavedSettings;
     if (gui.is_nav_button)
         flags |= ImGuiWindowFlags_NoMouseInputs;
+    if (grid) {
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 12.f * std::min(VIEWPORT_SCALE.x, VIEWPORT_SCALE.y));
+        ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 10.f * std::min(VIEWPORT_SCALE.x, VIEWPORT_SCALE.y));
+        ImGui::PushStyleColor(ImGuiCol_Button, accent);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, shibuya::lighten(accent, .32f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, shibuya::lighten(accent, .12f));
+        ImGui::PushStyleColor(ImGuiCol_Text, ink);
+        ImGui::PushStyleColor(ImGuiCol_PopupBg, ImVec4(.12f,.13f,.20f,.97f));
+        ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(accent.x,accent.y,accent.z,.22f));
+        ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(accent.x,accent.y,accent.z,.38f));
+        ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(accent.x,accent.y,accent.z,.45f));
+    }
     ImGui::Begin("##home_screen", &gui.vita_area.home_screen, flags);
     if (!emuenv.display.imgui_render || ImGui::IsWindowHovered(ImGuiHoveredFlags_RootAndChildWindows))
         gui.vita_area.information_bar = true;
@@ -606,14 +657,16 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
         }
     }
 
-    if (!gui.vita_area.start_screen && !gui.vita_area.live_area_screen && (!gui.theme_backgrounds.empty() || !gui.user_backgrounds.empty())) {
+    if (!shibuya::rotate_wallpapers || emuenv.cfg.delay_background <= 0)
+        last_time["home"] = current_time();
+    if (shibuya::rotate_wallpapers && emuenv.cfg.delay_background > 0 && !gui.vita_area.start_screen && !gui.vita_area.live_area_screen && (!gui.theme_backgrounds.empty() || !gui.user_backgrounds.empty())) {
         if (last_time["home"] == 0)
             last_time["home"] = current_time();
 
         while (last_time["home"] + emuenv.cfg.delay_background < current_time()) {
             last_time["home"] += emuenv.cfg.delay_background;
 
-            if (gui.users[emuenv.io.user_id].use_theme_bg)
+            if (gui.users[emuenv.io.user_id].use_theme_bg && !gui.theme_backgrounds.empty())
                 gui.current_theme_bg = (gui.current_theme_bg + 1) % gui.theme_backgrounds.size();
             else if (gui.user_backgrounds.size() > 1)
                 gui.current_user_bg = (gui.current_user_bg + 1) % gui.user_backgrounds.size();
@@ -621,9 +674,26 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
     }
 
     draw_background(gui, emuenv);
+    // Optional procedural pastel wallpaper; installed artwork remains the default.
+    if (grid && shibuya::backdrop) {
+        auto *bg = ImGui::GetBackgroundDrawList();
+        const ImVec2 p(VIEWPORT_POS.x, VIEWPORT_POS.y + INFORMATION_BAR_HEIGHT);
+        const ImVec2 q(VIEWPORT_POS.x + VIEWPORT_SIZE.x, VIEWPORT_POS.y + VIEWPORT_SIZE.y);
+        const ImU32 c1 = ImGui::ColorConvertFloat4ToU32(shibuya::lighten(accent,.36f));
+        const ImU32 c2 = IM_COL32(255,245,252,255);
+        const ImU32 c3 = ImGui::ColorConvertFloat4ToU32(shibuya::lighten(accent,.68f));
+        bg->AddRectFilledMultiColor(p,q,c1,c2,c3,c1);
+        for (int i = 0; i < 23; ++i) {
+            const float x = p.x + (q.x-p.x) * ((i*37+13)%101)/101.f;
+            const float y = p.y + (q.y-p.y) * ((i*61+7)%103)/103.f;
+            const float r = (3.f + (i%3)*2.f) * std::min(VIEWPORT_SCALE.x,VIEWPORT_SCALE.y);
+            bg->AddQuadFilled(ImVec2(x,y-r),ImVec2(x+r*.55f,y),ImVec2(x,y+r),ImVec2(x-r*.55f,y),IM_COL32(255,255,255,185));
+        }
+    }
 
     // Size of the icon depending view mode
-    const float shibuya_bubble_size = 96.f * (VIEWPORT_SCALE.x < VIEWPORT_SCALE.y ? VIEWPORT_SCALE.x : VIEWPORT_SCALE.y);
+    const float unit = std::min(VIEWPORT_SCALE.x, VIEWPORT_SCALE.y);
+    const float shibuya_bubble_size = std::max(24.f * unit, std::min(96.f * unit, (VIEWPORT_SIZE.y - INFORMATION_BAR_HEIGHT - 82.f * VIEWPORT_SCALE.y) / 3.f - 37.f * unit));
     const ImVec2 ICON_SIZE(emuenv.cfg.apps_list_grid ? ImVec2(shibuya_bubble_size, shibuya_bubble_size) : ImVec2(emuenv.cfg.icon_size * VIEWPORT_SCALE.x, emuenv.cfg.icon_size * VIEWPORT_SCALE.x));
 
     // Size of column padding
@@ -655,15 +725,84 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
     const auto title_label = get_label_name(gui, TITLE);
     const auto last_time_label = get_label_name(gui, LAST_TIME);
     const float last_time_size = (ImGui::CalcTextSize(last_time_label.c_str()).x) + (38.f * VIEWPORT_SCALE.x);
-    // Keep the original controls available, but hide the grid toolbar by default.
-    static bool shibuya_toolbar_open = false;
-    if (emuenv.cfg.apps_list_grid) {
+    // A compact home toolbar: all advanced controls stay available.
+    if (grid) {
+        ImFont *soft_font = shibuya::font(emuenv.current_font_level);
+        if (soft_font) ImGui::PushFont(soft_font);
         ImGui::SetCursorPos(ImVec2(12.f * VIEWPORT_SCALE.x, 4.f * VIEWPORT_SCALE.y));
         if (ImGui::Button(shibuya_toolbar_open ? "Hide menu##shibuya" : "Menu##shibuya"))
             shibuya_toolbar_open = !shibuya_toolbar_open;
+        ImGui::SameLine();
+        if (ImGui::Button("Style##shibuya")) ImGui::OpenPopup("##shibuya_style");
+        if (ImGui::BeginPopup("##shibuya_style")) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(.96f,.96f,1.f,1.f));
+            bool changed = false;
+            ImGui::TextUnformatted("Shibuya Edition / Appearance");
+            for (int p = 0; p < shibuya::palette_count; ++p) {
+                if (ImGui::Selectable(shibuya::names[p], shibuya::palette == p, ImGuiSelectableFlags_None)) {
+                    shibuya::palette = p; changed = true;
+                }
+            }
+            if (shibuya::palette == 7)
+                changed |= ImGui::ColorEdit3("Custom accent", shibuya::custom, ImGuiColorEditFlags_NoInputs);
+            ImGui::Separator();
+            changed |= ImGui::Checkbox("Glossy bubbles", &shibuya::glossy);
+            changed |= ImGui::Checkbox("Bubble animations", &shibuya::motion);
+            changed |= ImGui::Checkbox("Pastel star wallpaper", &shibuya::backdrop);
+            changed |= ImGui::Checkbox("Rotate theme wallpapers", &shibuya::rotate_wallpapers);
+            if (changed) shibuya::save(emuenv.config_path);
+            ImGui::PushStyleColor(ImGuiCol_Text, ink);
+            if (ImGui::Button("Next wallpaper")) {
+                if (gui.users[emuenv.io.user_id].use_theme_bg && !gui.theme_backgrounds.empty())
+                    gui.current_theme_bg = (gui.current_theme_bg + 1) % gui.theme_backgrounds.size();
+                else if (!gui.user_backgrounds.empty())
+                    gui.current_user_bg = (gui.current_user_bg + 1) % gui.user_backgrounds.size();
+                last_time["home"] = current_time();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Done")) ImGui::CloseCurrentPopup();
+            ImGui::PopStyleColor(2);
+            ImGui::EndPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Themes##shibuya")) {
+            themes.clear();
+            themes.emplace_back("default", "Default Vita theme");
+            try {
+                const auto dir = emuenv.pref_path / "ux0/theme";
+                if (fs::exists(dir)) for (const auto &entry : fs::directory_iterator(dir)) {
+                    if (!fs::is_directory(entry.path())) continue;
+                    pugi::xml_document doc;
+                    if (!doc.load_file((entry.path() / "theme.xml").c_str())) continue;
+                    const auto id = fs_utils::path_to_utf8(entry.path().filename());
+                    if (id == "default") continue;
+                    const auto name = doc.child("theme").child("InfomationProperty").child("m_title").child("m_default").text().as_string();
+                    themes.emplace_back(id, *name ? std::string(name) : id);
+                }
+            } catch (const std::exception &e) { LOG_WARN("Shibuya theme listing: {}", e.what()); }
+            std::sort(themes.begin()+1, themes.end(), [](const auto &a, const auto &b) { return a.second < b.second; });
+            ImGui::OpenPopup("##shibuya_themes");
+        }
+        if (soft_font) ImGui::PopFont();
+        if (ImGui::BeginPopup("##shibuya_themes")) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(.96f,.96f,1.f,1.f));
+            ImGui::TextUnformatted("Installed Vita themes");
+            ImGui::Separator();
+            for (const auto &theme : themes) {
+                ImGui::PushID(theme.first.c_str());
+                if (ImGui::Selectable(theme.second.c_str(), gui.users[emuenv.io.user_id].theme_id == theme.first)) {
+                    queued_theme = theme.first;
+                    shibuya::backdrop = false;
+                    shibuya::save(emuenv.config_path);
+                }
+                ImGui::PopID();
+            }
+            ImGui::PopStyleColor();
+            ImGui::EndPopup();
+        }
     }
     if (!emuenv.cfg.apps_list_grid || shibuya_toolbar_open) {
-        ImGui::PushStyleColor(ImGuiCol_Text, GUI_COLOR_TEXT_TITLE);
+        ImGui::PushStyleColor(ImGuiCol_Text, grid ? ink : GUI_COLOR_TEXT_TITLE);
         ImGui::SetCursorPosY((emuenv.cfg.apps_list_grid ? 34.f : 4.f) * VIEWPORT_SCALE.y);
         if (!emuenv.cfg.apps_list_grid) {
             ImGui::Columns(7);
@@ -782,6 +921,7 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
     const auto POS_APP_LIST = ImVec2(VIEWPORT_POS.x + (60.f * VIEWPORT_SCALE.x), VIEWPORT_POS.y + MARGIN_HEIGHT);
     const auto SIZE_APP_LIST = ImVec2(emuenv.cfg.apps_list_grid ? 840.f * VIEWPORT_SCALE.x : 900.f * VIEWPORT_SCALE.x, VIEWPORT_SIZE.y - MARGIN_HEIGHT);
     auto child_flags = ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings;
+    if (grid) child_flags |= ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
     if (gui.is_nav_button)
         child_flags |= ImGuiWindowFlags_NoMouseInputs;
     ImGui::SetNextWindowPos(emuenv.cfg.apps_list_grid ? POS_APP_LIST : ImVec2(emuenv.logical_viewport_pos.x, VIEWPORT_POS.y + MARGIN_HEIGHT), ImGuiCond_Always);
@@ -815,57 +955,101 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
 
     ImGui::SetWindowFontScale(emuenv.cfg.apps_list_grid ? 0.85f : 1.1f);
     const float grid_label_height = 2.f * ImGui::GetTextLineHeightWithSpacing();
-    const float grid_pitch_y = std::max(132.f * VIEWPORT_SCALE.y, ICON_SIZE.y + grid_label_height + 12.f * VIEWPORT_SCALE.y);
-    const float grid_top = ImGui::GetCursorPosY() + 6.f * VIEWPORT_SCALE.y;
+    const float grid_pitch_y = std::max(1.f, (SIZE_APP_LIST.y - 8.f * VIEWPORT_SCALE.y) / 3.f);
+    const float grid_top = ImGui::GetCursorPosY() + std::max(0.f, (grid_pitch_y - ICON_SIZE.y - grid_label_height - ImGui::GetStyle().ItemSpacing.y) / 2.f);
     ImGui::PushStyleColor(ImGuiCol_Text, GUI_COLOR_TEXT);
 
     std::vector<std::string> visible_apps{};
-
+    const auto passes_filter = [&](const App &app) {
+        const bool is_sys = app.path.starts_with("NPXS") && app.path != "NPXS10007";
+        if (!is_sys && (app_filter(app.title_id) || ((app_region != HOMEBREW) && (app_compat_state != ALL_COMPAT_STATE) && (app_compat_state != app.compat))))
+            return false;
+        return gui.app_search_bar.PassFilter(app.title.c_str()) || gui.app_search_bar.PassFilter(app.title_id.c_str());
+    };
+    // Keep a complete filtered list for controller navigation, not just the visible page.
+    std::vector<App> filtered_system, filtered_user;
+    const auto collect = [&](const std::vector<App> &apps, std::vector<App> &filtered) {
+        for (const auto &app : apps) if (passes_filter(app)) {
+            apps_list_filtered.push_back(app.path);
+            filtered.push_back(app);
+        }
+    };
+    if (emuenv.cfg.display_system_apps) collect(gui.app_selector.sys_apps, filtered_system);
+    collect(gui.app_selector.user_apps, filtered_user);
+    const int count = static_cast<int>(apps_list_filtered.size());
+    const int page_count = std::max(1, (count + 9) / 10);
+    page = std::clamp(page, 0, page_count - 1);
+    bool swipe_consumed = false;
+    if (grid) {
+        ImGui::SetScrollY(0.f);
+        if (gui.is_nav_button) {
+            const int index = vector_utils::find_index(apps_list_filtered, current_selected_app);
+            if (index >= 0) page = index / 10;
+            swipe_tracking = false;
+        } else {
+            const bool hover = ImGui::IsWindowHovered();
+            const auto mouse = ImGui::GetIO().MousePos;
+            if (ImGui::IsMouseClicked(0)) {
+                swipe_tracking = hover && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId);
+                swipe_origin = mouse;
+            }
+            if (swipe_tracking && ImGui::IsMouseReleased(0)) {
+                const float dy = mouse.y - swipe_origin.y;
+                const float dx = mouse.x - swipe_origin.x;
+                if (std::abs(dy) > 48.f * unit && std::abs(dy) > std::abs(dx) * 1.2f) {
+                    page = std::clamp(page + (dy < 0.f ? 1 : -1), 0, page_count - 1);
+                    swipe_consumed = true;
+                }
+                swipe_tracking = false;
+            } else if (!ImGui::IsMouseDown(0)) swipe_tracking = false;
+            if (hover && ImGui::GetIO().MouseWheel != 0.f)
+                page = std::clamp(page + (ImGui::GetIO().MouseWheel < 0.f ? 1 : -1), 0, page_count - 1);
+        }
+    }
+    if (drawn_page != page) { drawn_page = page; page_started = ImGui::GetTime(); }
+    int display_index = 0;
     const auto display_app = [&](const std::vector<gui::App> &apps_list, std::map<std::string, ImGui_Texture> &apps_icon) {
         for (const auto &app : apps_list) {
-            const auto is_sys = app.path.starts_with("NPXS") && (app.path != "NPXS10007");
-
-            if (!is_sys) {
-                // Filter app by region and type
-                if (app_filter(app.title_id))
-                    continue;
-
-                // Filter commercial app by compatibility
-                if ((app_region != HOMEBREW) && (app_compat_state != ALL_COMPAT_STATE) && (app_compat_state != app.compat))
-                    continue;
-            }
-
-            // Search app by title or title id
-            if (!gui.app_search_bar.PassFilter(app.title.c_str()) && !gui.app_search_bar.PassFilter(app.title_id.c_str()))
-                continue;
-
-            const auto slot = shibuya_grid_slot(static_cast<int32_t>(apps_list_filtered.size()));
-            const float GRID_INIT_POS = SIZE_APP_LIST.x / 2.f + 0.5f * grid_pitch_x * shibuya_grid_horizontal_position(slot);
+            const int index = display_index++;
+            if (grid && index / 10 != page) continue;
+            const auto slot = shibuya_grid_slot(index);
+            const float GRID_INIT_POS = SIZE_APP_LIST.x / 2.f + 0.5f * grid_pitch_x * shibuya_grid_horizontal_position(slot, index, count - 1);
             const float GRID_ICON_POS = GRID_INIT_POS - ICON_SIZE.x / 2.f;
-            if (emuenv.cfg.apps_list_grid)
-                ImGui::SetCursorPos(ImVec2(GRID_ICON_POS, grid_top + slot.row * grid_pitch_y));
+            if (grid)
+                ImGui::SetCursorPos(ImVec2(GRID_ICON_POS, grid_top + (slot.row % 3) * grid_pitch_y));
             const auto POS_ICON = ImGui::GetCursorPos();
             ImGui::PushID(app.path.c_str());
 
             if (emuenv.cfg.apps_list_grid)
                 ImGui::SetCursorPosX(GRID_ICON_POS);
 
-            // Get the current app index off the apps list.
-            apps_list_filtered.push_back(app.path);
-
             // Check if the current app is selected.
             const auto is_current_app_selected = gui.is_nav_button && (current_selected_app == app.path);
             const auto icon_flags = emuenv.cfg.apps_list_grid ? ImGuiSelectableFlags_None : ImGuiSelectableFlags_SpanAllColumns;
-            if (ImGui::Selectable("##icon", is_current_app_selected || (selected_app == app.path), icon_flags, SELECTABLE_APP_SIZE)) {
+            if (grid) {
+                // The invisible hit target retains upstream selection/context-menu behavior.
+                ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0,0,0,0));
+                ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0,0,0,0));
+                ImGui::PushStyleColor(ImGuiCol_HeaderActive, ImVec4(0,0,0,0));
+            }
+            const bool activated = ImGui::Selectable("##icon", is_current_app_selected || (selected_app == app.path), icon_flags, SELECTABLE_APP_SIZE);
+            const bool bubble_hover = ImGui::IsItemHovered();
+            const bool bubble_pressed = ImGui::IsItemActive();
+            if (grid) ImGui::PopStyleColor(3);
+            if (activated && !swipe_consumed) {
                 selected_app.clear();
                 pre_load_app(gui, emuenv, emuenv.cfg.show_live_area_screen, app.path);
             }
-
-            if (!gui.configuration_menu.custom_settings_dialog && (ImGui::IsItemHovered() || is_current_app_selected))
+            if (!gui.configuration_menu.custom_settings_dialog && (bubble_hover || is_current_app_selected))
                 emuenv.app_path = app.path;
             if (emuenv.app_path == app.path)
                 draw_app_context_menu(gui, emuenv, app.path);
-            const auto STITLE_SIZE = ImGui::CalcTextSize(app.stitle.c_str(), nullptr, false, grid_label_width);
+            ImFont *label_font = ImGui::GetFont();
+            // Keep the original CJK/other-language glyph coverage for non-ASCII titles.
+            if (grid && std::all_of(app.stitle.begin(), app.stitle.end(), [](unsigned char c){ return c < 128; }))
+                if (auto *f = shibuya::font(emuenv.current_font_level)) label_font = f;
+            const float label_size = ImGui::GetFontSize();
+            const auto STITLE_SIZE = label_font->CalcTextSizeA(label_size, FLT_MAX, grid_label_width, app.stitle.c_str());
             const auto item_rect_max = ImGui::GetItemRectMax().y;
 
             // Get the min and full item rect max, depending on the view mode.
@@ -879,14 +1063,12 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
             const auto element_is_within_visible_area = (MIN_ITEM_RECT_MAX >= POS_APP_LIST.y) && (item_rect_min <= MAX_LIST_POS);
 
             // When the app is selected.
-            if (is_current_app_selected) {
+            if (is_current_app_selected && !grid) {
                 // Scroll to the app position when it is not visible.
                 if (item_rect_min < POS_APP_LIST.y)
                     ImGui::SetScrollHereY(0.f);
                 else if (FULL_ITEM_RECT_MAX > MAX_LIST_POS) {
-                    if (emuenv.cfg.apps_list_grid)
-                        ImGui::SetScrollY(ImGui::GetScrollY() + (FULL_ITEM_RECT_MAX - MAX_LIST_POS));
-                    else
+                    if (!grid)
                         ImGui::SetScrollHereY(1.f);
                 }
             }
@@ -910,7 +1092,40 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
                         ImGui::SetCursorPos(ImVec2(POS_ICON.x + (5.f * VIEWPORT_SCALE.x), POS_ICON.y + (5.f * VIEWPORT_SCALE.y)));
                     const auto POS_MIN = ImGui::GetCursorScreenPos();
                     const ImVec2 POS_MAX(POS_MIN.x + ICON_SIZE.x, POS_MIN.y + ICON_SIZE.y);
-                    ImGui::GetWindowDrawList()->AddImageRounded(apps_icon[app.path], POS_MIN, POS_MAX, ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, ICON_SIZE.x * 0.5f, ImDrawFlags_RoundCornersAll);
+                    auto *dl = ImGui::GetWindowDrawList();
+                    if (!grid) {
+                        dl->AddImageRounded(apps_icon[app.path], POS_MIN, POS_MAX, ImVec2(0,0), ImVec2(1,1), IM_COL32_WHITE, ICON_SIZE.x*.5f, ImDrawFlags_RoundCornersAll);
+                    } else {
+                        const bool focused = bubble_hover || is_current_app_selected || selected_app == app.path;
+                        const float age = static_cast<float>(ImGui::GetTime() - page_started) - .018f * (index % 10);
+                        const float t = shibuya::motion ? std::clamp(age / .25f, 0.f, 1.f) : 1.f;
+                        const float ease = 1.f - (1.f-t)*(1.f-t)*(1.f-t);
+                        const float focus_scale = shibuya::motion ? (bubble_pressed ? .95f : focused ? 1.035f : 1.f) : 1.f;
+                        const float r = ICON_SIZE.x*.5f * (.86f+.14f*ease) * focus_scale;
+                        const ImVec2 center(POS_MIN.x+ICON_SIZE.x*.5f, POS_MIN.y+ICON_SIZE.y*.5f + (1.f-ease)*6.f*unit);
+                        const ImVec2 lo(center.x-r,center.y-r), hi(center.x+r,center.y+r);
+                        const int alpha = static_cast<int>(255.f*(.55f+.45f*ease));
+                        if (shibuya::glossy) {
+                            dl->AddCircleFilled(ImVec2(center.x,center.y+3.f*unit),r+2.f*unit,IM_COL32(0,0,0,52),48);
+                            dl->AddCircleFilled(ImVec2(center.x,center.y+1.5f*unit),r+unit,IM_COL32(0,0,0,28),48);
+                        }
+                        dl->AddImageRounded(apps_icon[app.path],lo,hi,ImVec2(0,0),ImVec2(1,1),IM_COL32(255,255,255,alpha),r,ImDrawFlags_RoundCornersAll);
+                        if (shibuya::glossy) {
+                            // A curved highlight entirely inside the circular icon.
+                            ImVec2 glint[24];
+                            for (int k=0;k<24;++k) {
+                                const float a=6.2831853f*k/24.f;
+                                glint[k]=ImVec2(center.x+std::cos(a)*r*.66f, center.y-r*.43f+std::sin(a)*r*.22f);
+                            }
+                            dl->AddConvexPolyFilled(glint,24,IM_COL32(255,255,255,38));
+                            dl->AddCircle(center,r-.8f*unit,IM_COL32(255,255,255,116),48,1.1f*unit);
+                        }
+                        if (focused) {
+                            const ImU32 ring=ImGui::ColorConvertFloat4ToU32(accent);
+                            dl->AddCircle(center,r+3.f*unit,ring,48,2.f*unit);
+                            if (shibuya::glossy) dl->AddCircle(center,r+6.f*unit,IM_COL32(255,255,255,62),48,1.f*unit);
+                        }
+                    }
                 }
 
                 // Draw the custom config button
@@ -947,7 +1162,7 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
             if (!emuenv.cfg.apps_list_grid) {
                 ImGui::NextColumn();
                 ImGui::PushStyleVar(ImGuiStyleVar_SelectableTextAlign, ImVec2(0.5f, 0.5f));
-                ImGui::PushStyleColor(ImGuiCol_Text, !gui.theme_backgrounds_font_color.empty() && gui.users[emuenv.io.user_id].use_theme_bg ? gui.theme_backgrounds_font_color[gui.current_theme_bg] : GUI_COLOR_TEXT);
+                ImGui::PushStyleColor(ImGuiCol_Text, gui.current_theme_bg < gui.theme_backgrounds_font_color.size() && gui.users[emuenv.io.user_id].use_theme_bg ? gui.theme_backgrounds_font_color[gui.current_theme_bg] : GUI_COLOR_TEXT);
                 ImGui::Selectable(app.title_id.c_str(), false, ImGuiSelectableFlags_None, list_selectable_size);
                 ImGui::NextColumn();
                 ImGui::Selectable(app.app_ver == "0.00" ? "-" : app.app_ver.c_str(), false, ImGuiSelectableFlags_None, list_selectable_size);
@@ -976,12 +1191,12 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
                 const float label_width = std::min(STITLE_SIZE.x, grid_label_width);
                 ImGui::SetCursorPos(ImVec2(GRID_INIT_POS - label_width / 2.f, POS_ICON.y + ICON_SIZE.y + ImGui::GetStyle().ItemSpacing.y));
                 const auto text_pos = ImGui::GetCursorScreenPos();
-                const auto text_color = !gui.theme_backgrounds_font_color.empty() && gui.users[emuenv.io.user_id].use_theme_bg ? gui.theme_backgrounds_font_color[gui.current_theme_bg] : GUI_COLOR_TEXT;
+                const auto text_color = shibuya::backdrop ? ink : (gui.current_theme_bg < gui.theme_backgrounds_font_color.size() && gui.users[emuenv.io.user_id].use_theme_bg ? gui.theme_backgrounds_font_color[gui.current_theme_bg] : GUI_COLOR_TEXT);
                 const ImU32 shadow_color = (text_color.x + text_color.y + text_color.z > 1.5f) ? IM_COL32(0, 0, 0, 180) : IM_COL32(255, 255, 255, 160);
                 auto *draw_list = ImGui::GetWindowDrawList();
                 draw_list->PushClipRect(ImVec2(text_pos.x - 2.f, text_pos.y - 2.f), ImVec2(text_pos.x + grid_label_width + 2.f, text_pos.y + grid_label_height), true);
-                draw_list->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(text_pos.x + 1.f, text_pos.y + 1.f), shadow_color, app.stitle.c_str(), nullptr, grid_label_width);
-                draw_list->AddText(ImGui::GetFont(), ImGui::GetFontSize(), text_pos, ImGui::GetColorU32(text_color), app.stitle.c_str(), nullptr, grid_label_width);
+                draw_list->AddText(label_font, label_size, ImVec2(text_pos.x + 1.f, text_pos.y + 1.f), shadow_color, app.stitle.c_str(), nullptr, grid_label_width);
+                draw_list->AddText(label_font, label_size, text_pos, ImGui::GetColorU32(text_color), app.stitle.c_str(), nullptr, grid_label_width);
                 draw_list->PopClipRect();
             }
             if (!emuenv.cfg.apps_list_grid)
@@ -992,22 +1207,38 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
 
     // Draw System Applications
     if (emuenv.cfg.display_system_apps)
-        display_app(gui.app_selector.sys_apps, gui.app_selector.sys_apps_icon);
+        display_app(filtered_system, gui.app_selector.sys_apps_icon);
 
     // Draw User Applications
-    display_app(gui.app_selector.user_apps, gui.app_selector.user_apps_icon);
+    display_app(filtered_user, gui.app_selector.user_apps_icon);
 
-    if (emuenv.cfg.apps_list_grid && !apps_list_filtered.empty()) {
-        const auto last_slot = shibuya_grid_slot(static_cast<int32_t>(apps_list_filtered.size() - 1));
-        // Reserve content height for the manual grid so scrolling remains functional.
-        ImGui::SetCursorPos(ImVec2(0.f, grid_top + (last_slot.row + 1) * grid_pitch_y));
+    if (grid) {
+        // The home page is a fixed viewport, not a continuous scrolling list.
+        ImGui::SetCursorPos(ImVec2(1.f, std::max(1.f, SIZE_APP_LIST.y - 10.f * VIEWPORT_SCALE.y)));
         ImGui::Dummy(ImVec2(1.f, 1.f));
     }
     ImGui::PopStyleColor();
     ImGui::Columns(1);
     ImGui::SetWindowFontScale(1.f);
-    ImGui::ScrollWhenDragging();
+    if (!grid) ImGui::ScrollWhenDragging();
     ImGui::EndChild();
+    if (grid && page_count > 1) {
+        // Buttons provide a second route to paging if a touch swipe is awkward.
+        ImGui::SetCursorPos(ImVec2(VIEWPORT_SIZE.x - 228.f * VIEWPORT_SCALE.x, 4.f * VIEWPORT_SCALE.y));
+        if (ImGui::Button("<##page_prev")) { page = std::max(0, page-1); gui.is_nav_button = false; }
+        ImGui::SameLine();
+        ImGui::TextColored(accent, "%d / %d", page+1, page_count);
+        ImGui::SameLine();
+        if (ImGui::Button(">##page_next")) { page = std::min(page_count-1, page+1); gui.is_nav_button = false; }
+        auto *dl = ImGui::GetWindowDrawList();
+        const float d = 12.f*unit;
+        const int shown = std::min(page_count, 9);
+        const int first = std::clamp(page-4, 0, page_count-shown);
+        for (int i=0;i<shown;++i) {
+            const ImVec2 center(VIEWPORT_POS.x+VIEWPORT_SIZE.x-17.f*unit, VIEWPORT_POS.y+VIEWPORT_SIZE.y*.72f+(i-(shown-1)*.5f)*d);
+            dl->AddCircleFilled(center, (first+i==page ? 3.5f : 2.2f)*unit, first+i==page ? ImGui::ColorConvertFloat4ToU32(accent) : IM_COL32(255,255,255,120),16);
+        }
+    }
 
     // When visible apps list is not empty, set first visible app
     if (!visible_apps.empty())
@@ -1023,7 +1254,7 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
     const auto ARROW_SELECT_WIDTH_POS = ARROW_WIDTH_POS - (SELECTABLE_SIZE.x / 2.f);
 
     // Set arrow position of up
-    if (current_scroll_pos > 0) {
+    if (!grid && current_scroll_pos > 0) {
         const auto ARROW_UP_HEIGHT_POS = 110.f * VIEWPORT_SCALE.y;
         const auto ARROW_UP_CENTER = ImVec2(ARROW_DRAW_WIDTH_POS, VIEWPORT_POS.y + ARROW_UP_HEIGHT_POS);
         window_draw_list->AddTriangleFilled(
@@ -1056,7 +1287,7 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
     }
 
     // Set arrow position of down
-    if (current_scroll_pos < max_scroll_pos) {
+    if (!grid && current_scroll_pos < max_scroll_pos) {
         const auto ARROW_DOWN_HEIGHT_POS = VIEWPORT_SIZE.y - (30.f * VIEWPORT_SCALE.y);
         const ImVec2 ARROW_DOWN_CENTER(ARROW_DRAW_WIDTH_POS, VIEWPORT_POS.y + ARROW_DOWN_HEIGHT_POS);
         window_draw_list->AddTriangleFilled(
@@ -1071,6 +1302,7 @@ void draw_home_screen(GuiState &gui, EmuEnvState &emuenv) {
         }
     }
     ImGui::End();
+    if (grid) { ImGui::PopStyleColor(8); ImGui::PopStyleVar(2); }
     ImGui::PopStyleVar();
 }
 
